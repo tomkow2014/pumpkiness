@@ -55,7 +55,7 @@ pub fn balance(shared: &Shared, player: &Player) -> Result<u64, String> {
     {
         return Ok(account.cents);
     }
-    let cents = state.config.starting_balance * 100;
+    let cents = state.config.economy.starting_balance * 100;
     state.update(|saved| {
         let account = saved.accounts.entry(id).or_insert_with(|| Account {
             name: name.clone(),
@@ -245,7 +245,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pumpkiness-ledger-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let mut state = State::load(&dir).unwrap();
-        assert_eq!(state.config.starting_balance, 100);
+        assert_eq!(state.config.economy.starting_balance, 100);
         for (name, cents) in [("a", 100), ("b", 50), ("full", u64::MAX)] {
             state.saved.accounts.insert(
                 name.into(),

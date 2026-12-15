@@ -43,18 +43,34 @@ Stop the server before editing `plugins/data/pumpkiness/config.yml`, then restar
 to apply changes. The default settings are:
 
 ```yaml
-starting_balance: 100
-home_limit: 3
-request_timeout_seconds: 60
-afk_timeout_seconds: 300
-teleport_warmup_seconds: 0
-teleport_cooldown_seconds: 0
-route_private_message_aliases: true
-motd:
-  - 'Welcome! Use /rules to see the server rules.'
-rules:
-  - 'Respect other players and their builds.'
+economy:
+  starting_balance: 100
+teleports:
+  home_limit: 3
+  request_timeout_seconds: 60
+  warmup_seconds: 5
+  cooldown_seconds: 5
+  darkness: true
+activity:
+  afk_timeout_seconds: 300
+messages:
+  route_private_message_aliases: true
+  motd:
+    - 'Welcome! Use /rules to see the server rules.'
+  rules:
+    - 'Respect other players and their builds.'
 ```
+
+On startup, PumpkinEss migrates flat settings into these sections and keeps
+the original in `config.yml.bak`. If both formats specify the same setting,
+the grouped value wins.
+
+Teleports default to a five-second warmup and a five-second cooldown.
+Stand still while the waypoint counts down above the hotbar.
+The waypoint contracts as the screen dims briefly before the jump. Set
+`teleports.darkness` to `false` to keep only the waypoint animation.
+An interrupted teleport shows a red `X` and the reason. Set `warmup_seconds`
+to `0` for instant teleports or `cooldown_seconds` to `0` to disable the cooldown.
 
 Set `afk_timeout_seconds` to `0` for manual AFK only, or `motd: []` to disable
 the welcome message. Changing `starting_balance` only affects new accounts.

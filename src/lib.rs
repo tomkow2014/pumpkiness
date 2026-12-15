@@ -55,7 +55,12 @@ impl Plugin for PumpkinEss {
         ))?));
         commands::register(&context, &state).await?;
         *self.0.lock().unwrap() = Some(state.clone());
-        let messages = state.lock().unwrap().config.route_private_message_aliases;
+        let messages = state
+            .lock()
+            .unwrap()
+            .config
+            .messages
+            .route_private_message_aliases;
         context.register_event_handler::<PlayerCommandPreprocessEvent, _>(
             BuiltinAliases {
                 messages,
@@ -124,7 +129,7 @@ impl Plugin for PumpkinEss {
                 state.teleports.expire_cooldowns();
             }
         });
-        if state.lock().unwrap().config.teleport_warmup_seconds > 0 {
+        if state.lock().unwrap().config.teleports.warmup_seconds > 0 {
             scheduler::schedule_repeating_task(1, 1, move |server| {
                 let state = state.clone();
                 async move { teleport::tick(&state, &server).await }
@@ -171,6 +176,7 @@ impl EventHandler<PlayerCommandPreprocessEvent> for BuiltinAliases {
             }
             let args = rest.split_whitespace().collect::<Vec<_>>();
             match command[..end].to_ascii_lowercase().as_str() {
+                "list" if args.is_empty() => event.command = "ls".into(),
                 "msg" | "tell" | "w" if self.messages => event.command = format!("emsg{rest}"),
                 "i" | "ei" => event.command = format!("eitem{rest}"),
                 "gamemode" if !rest.contains('@') && args.len() <= 2 => {
@@ -271,7 +277,7 @@ impl EventHandler<PlayerJoinEvent> for PlayerEvents {
             use pumpkin_plugin_api::logging::{LogLevel, log};
             log(LogLevel::Error, &error);
         }
-        let motd = self.0.lock().unwrap().config.motd.clone();
+        let motd = self.0.lock().unwrap().config.messages.motd.clone();
         for line in motd {
             tell(&event.player, line);
         }

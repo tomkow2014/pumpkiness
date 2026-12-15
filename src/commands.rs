@@ -1,5 +1,7 @@
 use std::time::{Duration, Instant};
 
+mod directory;
+
 use pumpkin_plugin_api::{
     Context, Player, Server,
     command::{
@@ -24,6 +26,8 @@ use crate::{
 
 #[derive(Clone, Copy)]
 enum Action {
+    Help,
+    List,
     SetHome,
     Home,
     Homes,
@@ -72,15 +76,27 @@ impl Action {
     }
 }
 
-pub async fn register(context: &Context, state: &Shared) -> Result<(), String> {
-    context.register_permission(&Permission {
-        node: crate::inspect::EDIT.into(),
-        description: "Edit other players' inventories through invsee".into(),
-        default: PermissionDefault::Op(PermissionLevel::Two),
-        children: vec![],
-    })?;
-    for (action, name, description, arguments, optional, admin) in [
-        (Gm, "gm", "Change game mode", &["mode"][..], false, true),
+type Definition = (
+    Action,
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+    bool,
+    bool,
+);
+
+fn definitions() -> &'static [Definition] {
+    &[
+        (
+            Help,
+            "ehelp",
+            "Browse PumpkinEss commands",
+            &["category", "page"],
+            true,
+            false,
+        ),
+        (List, "ls", "List online players", &[], false, false),
+        (Gm, "gm", "Change game mode", &["mode"], false, true),
         (Top, "top", "Teleport to the surface", &[], false, true),
         (Utility(Afk), "afk", "Toggle away status", &[], false, false),
         (
@@ -318,14 +334,7 @@ pub async fn register(context: &Context, state: &Shared) -> Result<(), String> {
             false,
             true,
         ),
-        (
-            SetHome,
-            "sethome",
-            "Save a home",
-            &["name"][..],
-            true,
-            false,
-        ),
+        (SetHome, "sethome", "Save a home", &["name"], true, false),
         (
             Home,
             "home",
@@ -456,7 +465,17 @@ pub async fn register(context: &Context, state: &Shared) -> Result<(), String> {
             false,
             false,
         ),
-    ] {
+    ]
+}
+
+pub async fn register(context: &Context, state: &Shared) -> Result<(), String> {
+    context.register_permission(&Permission {
+        node: crate::inspect::EDIT.into(),
+        description: "Edit other players' inventories through invsee".into(),
+        default: PermissionDefault::Op(PermissionLevel::Two),
+        children: vec![],
+    })?;
+    for &(action, name, description, arguments, optional, admin) in definitions() {
         let permission = format!("pumpkiness:command.{name}");
         context.register_permission(&Permission {
             node: permission.clone(),
@@ -532,7 +551,7 @@ pub async fn register(context: &Context, state: &Shared) -> Result<(), String> {
             };
             let parser = ArgumentType::String(kind);
             let node = CommandNode::argument(argument, &parser).execute(handler(i + 1));
-            let node = if matches!(argument, "message" | "amount" | "radius") {
+            let node = if matches!(argument, "message" | "amount" | "radius" | "page") {
                 node
             } else {
                 node.suggest(handler(i + 1))
@@ -603,6 +622,11 @@ impl CommandSuggestionHandler for Handler {
             }
         }
         match argument {
+            "category" => {
+                for category in directory::available(&sender, None).await.keys() {
+                    add(category);
+                }
+            }
             "name" if matches!(self.action, Home | SetHome | DelHome) => {
                 if let Some(player) = sender.as_player() {
                     let id = player_id(&player);
@@ -663,13 +687,7 @@ impl CommandHandler for Handler {
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
         if self.count < self.arguments.len() && !self.optional {
-            let usage = match self.action {
-                Money(Economy::Eco) => "/eco <give|take|set> <player> <amount>".into(),
-                Gm => "/gm <s|c|a|sp> [player]".into(),
-                Utility(Item) => "/item <item> [amount]".into(),
-                Utility(Mob) => "/mob <mob> [amount]".into(),
-                _ => format!("/{} <{}>", self.name, self.arguments.join("> <")),
-            };
+            let usage = directory::usage(self.action, self.name, self.arguments, self.optional);
             sender.send_system_message(self.action.accent().labeled("Usage: ", &usage));
             return Ok(0);
         }
@@ -787,6 +805,11 @@ impl Handler {
     ) -> Result<(), String> {
         let accent = self.action.accent();
         match self.action {
+            Help => return directory::help(sender, args).await,
+            List => {
+                directory::players(&self.state, sender, server);
+                return Ok(());
+            }
             TpaAll if !args.is_empty() => {
                 let host = visible(&self.state, server, args[0])?;
                 self.request(server, &host, &player_id(&host), None)?;
@@ -895,8 +918,8 @@ impl Handler {
         if matches!(self.action, Rules | Motd) {
             let state = self.state.lock().unwrap();
             let lines = match self.action {
-                Rules => state.config.rules.clone(),
-                _ => state.config.motd.clone(),
+                Rules => state.config.messages.rules.clone(),
+                _ => state.config.messages.motd.clone(),
             };
             drop(state);
             for line in lines {
@@ -935,7 +958,7 @@ impl Handler {
                     .then(|| Location::home(server, &player))
                     .transpose()?;
                 let mut state = self.state.lock().unwrap();
-                let limit = state.config.home_limit;
+                let limit = state.config.teleports.home_limit;
                 let verb = state.update(|saved| {
                     if let Some(location) = location {
                         let homes = saved.homes.entry(id).or_default();
@@ -1077,7 +1100,7 @@ impl Handler {
                     .send_system_message(accent.sentence(&format!("{verb} "), &target.get_name()));
             }
             Rules | Motd | DelWarp | Gm | Mode(_) | Native(_) | Money(_) | Heal | Feed | Fly
-            | Ping | Utility(_) => {
+            | Ping | Utility(_) | Help | List => {
                 unreachable!("handled before the player check")
             }
         }
@@ -1167,7 +1190,7 @@ impl Handler {
         if state.requests.keys().any(|(from, _)| from == id) {
             return Err("You already have an outgoing request. Use /tpacancel first.".into());
         }
-        let seconds = state.config.request_timeout_seconds;
+        let seconds = state.config.teleports.request_timeout_seconds;
         let expires_at = Instant::now() + Duration::from_secs(seconds.into());
         for (to, _) in &targets {
             state.requests.insert(
@@ -1266,7 +1289,7 @@ impl Handler {
             &self.state,
             server,
             traveler,
-            Destination::Player(player_id(target)),
+            Destination::Player(player_id(target), target.get_name()),
         )
         .await
         {

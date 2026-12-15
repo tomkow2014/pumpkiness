@@ -5,6 +5,17 @@
 `<required>` and `[optional]` mark arguments. **OP** means operator level 2 or higher by default.
 Aliases use the same permission as the main command.
 
+## Player list and help
+
+| Command | What it does | Permission | Default |
+| --- | --- | --- | --- |
+| `/ls`, `/list` | List visible players alphabetically with an online count and AFK markers. Click a name to start a private message. | `pumpkiness:command.ls` | All |
+| `/ehelp [category] [page]` | Browse permitted PumpkinEss commands. Click a category or try `/ehelp travel`. Click a command to fill the chat input. | `pumpkiness:command.ehelp` | All |
+
+Player `/list` commands use PumpkinEss. From the console, use `/ls` for the plugin list.
+`/ehelp` supports tab completion for `info`, `travel`, `requests`, `economy`,
+`chat`, `tools`, `moderation`, and `world`.
+
 ## Travel
 
 | Command | What it does | Permission | Default |
@@ -57,7 +68,7 @@ You can also accept or decline in chat. If several requests are pending, specify
 | `/motd` | Show the message of the day. | `pumpkiness:command.motd` | All |
 
 By default, `/msg`, `/tell` and `/w` use `/emsg` and its permission. Set
-`route_private_message_aliases: false` to use Pumpkin's own commands instead.
+`route_private_message_aliases: false` under `messages` to use Pumpkin's own commands instead.
 
 ## Player tools
 

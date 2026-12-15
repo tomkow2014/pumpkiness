@@ -111,7 +111,7 @@ pub fn check_activity(shared: &Shared, server: &Server) {
         let current = Activity::sample(&player);
         let change = {
             let mut state = shared.lock().unwrap();
-            let timeout = state.config.afk_timeout_seconds;
+            let timeout = state.config.activity.afk_timeout_seconds;
             match state.activity.entry(id) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert(current);
