@@ -1,24 +1,29 @@
-# PumpkinEss
+<p align="center">
+  <img src="assets/pumpkiness.svg" width="490" alt="PumpkinEss">
+</p>
 
-Essential commands for [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin) servers.
-Works on stock Pumpkin `0.3.0+26.4-26.70`.
+<p align="center">
+  Homes, warps, payments and staff tools for <a href="https://github.com/Pumpkin-MC/Pumpkin">Pumpkin</a> survival servers.
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="COMMANDS.md">Commands</a> ·
+  <a href="COMMANDS.md#permissions">Permissions</a> ·
+  <a href="#configure">Configuration</a>
+</p>
 
 ## Features
 
-| | What you can do |
-| --- | --- |
-| Travel | Save named homes, browse clickable destinations, visit shared warps and return with `/back`. |
-| Teleport requests | Send `/tpa` or `/tpahere` requests and accept them in chat. Configure warmups and cooldowns. |
-| Economy | Pay players with `/pay Alex 2.50`, check balances and view the leaderboard with `/baltop`. |
-| Chat and activity | Send private messages, ignore players, check `/seen` and mark idle players AFK automatically. |
-| Moderation | Inspect inventories, look up player details, monitor private messages and toggle `/vanish`. |
-| Server tools | Set spawn, change time and weather, switch game modes, heal players and enable flight. |
-
-See the [command and permission reference](COMMANDS.md) for syntax, aliases and examples.
-With `/vanish`, equipment changes can briefly show and native command suggestions
-can still reveal player names.
+- **Homes and warps** — Save a base with `/sethome base`, click a name in `/homes` to return, or share a destination with the whole server.
+- **Teleport requests** — Ask to join a friend with `/tpa`. They can accept or decline in chat.
+- **Economy** — Send money with `/pay Alex 2.50` and check the leaderboard with `/baltop`.
+- **Chat and activity** — Message friends, ignore players and automatically mark idle players AFK.
+- **Staff tools** — Inspect inventories, heal players, enable flight and manage time and weather.
 
 ## Install
+
+Targets stock Pumpkin `0.3.0+26.4-26.70`. [Build the plugin](#build-from-source) to get the Wasm file.
 
 1. Copy `pumpkin_ess.wasm` into your server's `plugins/` directory.
 2. Start Pumpkin and approve the plugin's `fs.write.data` permission.
