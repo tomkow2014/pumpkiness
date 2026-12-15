@@ -8,8 +8,7 @@
 
 <p align="center">
   <a href="#install">Install</a> ·
-  <a href="COMMANDS.md">Commands</a> ·
-  <a href="COMMANDS.md#permissions">Permissions</a> ·
+  <a href="COMMANDS.md">Commands &amp; permissions</a> ·
   <a href="#configure">Configuration</a>
 </p>
 
