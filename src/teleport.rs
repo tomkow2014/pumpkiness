@@ -5,7 +5,9 @@ use std::{
 
 use pumpkin_plugin_api::{
     Player, Server,
+    host::sounds::{Sound, SoundCategory},
     host::status_effect::{StatusEffectInstance, StatusEffectType},
+    particles::Particle,
     uuid,
 };
 
@@ -33,12 +35,28 @@ impl Teleports {
     }
 }
 
+#[derive(Clone)]
 pub enum Destination {
     Saved(Location, String, Accent),
     Player(String, String),
 }
 
 impl Destination {
+    fn resolve(
+        self,
+        shared: &Shared,
+        server: &Server,
+    ) -> Result<(Location, String, Accent), String> {
+        match self {
+            Self::Saved(location, label, accent) => Ok((location, label, accent)),
+            Self::Player(target, _) => online(server, &target)
+                .filter(|_| !shared.lock().unwrap().vanished.contains_key(&target))
+                .filter(|target| target.get_health() > 0.0)
+                .map(|target| (Location::of(&target), target.get_name(), Accent::Teleport))
+                .ok_or_else(|| "The target is offline or dead.".to_owned()),
+        }
+    }
+
     fn waypoint(&self) -> (&str, Accent) {
         match self {
             Self::Saved(_, label, accent) => (label, *accent),
@@ -52,12 +70,46 @@ struct Pending {
     destination: Destination,
     ready_at: Instant,
     frame: Frame,
-    fade_pending: bool,
+    transition_pending: bool,
 }
 
 const TRACK: usize = 14;
 const TRANSITION: Duration = Duration::from_millis(700);
-const DARKNESS_LEAD: Duration = Duration::from_millis(1700);
+const EFFECT_LEAD: Duration = Duration::from_millis(1700);
+
+enum Portal {
+    Gathering,
+    Burst,
+}
+
+fn particles(server: &Server, origin: &Location, landing: Option<&Location>, phase: Portal) {
+    // World broadcasts also send distant clients the coordinates of private homes.
+    for viewer in server.get_all_players() {
+        let at = Location::of(&viewer);
+        for point in std::iter::once(origin).chain(landing) {
+            if !at.within(point, 32.0) {
+                continue;
+            }
+            let (x, y, z) = point.position();
+            let center = (x, y + 0.9, z);
+            match phase {
+                Portal::Gathering => {
+                    viewer.spawn_particles(Particle::Portal, center, 42, (0.3, 0.5, 0.3), 0.65);
+                }
+                Portal::Burst => {
+                    viewer.spawn_particles(
+                        Particle::ReversePortal,
+                        center,
+                        36,
+                        (0.25, 0.45, 0.25),
+                        0.12,
+                    );
+                    viewer.spawn_particles(Particle::EndRod, center, 8, (0.25, 0.45, 0.25), 0.045);
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Frame {
@@ -156,7 +208,6 @@ pub async fn start(
     let pending = {
         let mut state = shared.lock().unwrap();
         let warmup = state.config.teleports.warmup_seconds;
-        let fade_pending = state.config.teleports.darkness;
         let teleports = &mut state.teleports;
         if teleports.pending.contains_key(&id) || teleports.in_flight.contains(&id) {
             return Err("You already have a teleport in progress.".into());
@@ -183,7 +234,7 @@ pub async fn start(
             destination,
             ready_at: now + Duration::from_secs(warmup.into()),
             frame,
-            fade_pending,
+            transition_pending: true,
         };
         if warmup != 0 {
             let (label, accent) = pending.destination.waypoint();
@@ -231,24 +282,33 @@ pub async fn tick(shared: &Shared, server: &Server) {
         if now < ready_at {
             let mut state = shared.lock().unwrap();
             let total = Duration::from_secs(state.config.teleports.warmup_seconds.into());
+            let darkness = state.config.teleports.darkness;
+            let visible = state.config.teleports.particles && !state.vanished.contains_key(&id);
             let Some(current) = state.teleports.pending.get_mut(&id) else {
                 continue;
             };
             let remaining = ready_at - now;
             let frame = progress(remaining, total);
-            let begin_fade = current.fade_pending && remaining <= DARKNESS_LEAD;
-            if current.ready_at != ready_at || (current.frame == frame && !begin_fade) {
+            let begin = current.transition_pending && remaining <= EFFECT_LEAD;
+            if current.ready_at != ready_at || (current.frame == frame && !begin) {
                 continue;
             }
-            if begin_fade {
-                current.fade_pending = false;
+            if begin {
+                current.transition_pending = false;
             }
+            let preview = (begin && visible).then(|| current.destination.clone());
             current.frame = frame;
             let (label, accent) = current.destination.waypoint();
             let label = label.to_owned();
             drop(state);
             waypoint(&traveler, &label, accent, frame);
-            if begin_fade {
+            if let Some(destination) = preview
+                && let Ok((location, _, _)) = destination.resolve(shared, server)
+            {
+                let landing = location.arrival_point(server);
+                particles(server, &origin, landing.as_ref(), Portal::Gathering);
+            }
+            if begin && darkness {
                 dim(&traveler, remaining).await;
             }
         } else {
@@ -309,14 +369,7 @@ async fn finish(
     id: String,
     pending: Pending,
 ) -> Result<(), String> {
-    let destination = match pending.destination {
-        Destination::Saved(location, label, accent) => Ok((location, label, accent)),
-        Destination::Player(target, _) => online(server, &target)
-            .filter(|_| !shared.lock().unwrap().vanished.contains_key(&target))
-            .filter(|target| target.get_health() > 0.0)
-            .map(|target| (Location::of(&target), target.get_name(), Accent::Teleport))
-            .ok_or_else(|| "The target is offline or dead.".to_owned()),
-    };
+    let destination = pending.destination.resolve(shared, server);
     let result = match destination {
         Ok((destination, label, accent)) => destination
             .teleport(server, traveler)
@@ -334,8 +387,26 @@ async fn finish(
             Instant::now() + Duration::from_secs(cooldown.into()),
         );
     }
-    state.back.insert(id, pending.origin);
+    let visible = state.config.teleports.particles && !state.vanished.contains_key(&id);
+    let sound = state.config.teleports.sound;
+    state.back.insert(id, pending.origin.clone());
     drop(state);
+    if sound {
+        traveler.play_sound(
+            Sound::EntityPlayerTeleport,
+            SoundCategory::Players,
+            0.65,
+            1.0,
+        );
+    }
+    if visible {
+        particles(
+            server,
+            &pending.origin,
+            Some(&Location::of(traveler)),
+            Portal::Burst,
+        );
+    }
     if pending.frame.seconds != 0 {
         waypoint(
             traveler,

@@ -10,6 +10,7 @@ use pumpkin_plugin_api::{
     },
     commands::{CommandHandler, CommandSuggestionHandler},
     common::GameMode,
+    host::sounds::{Sound, SoundCategory},
     permission::{Permission, PermissionDefault, PermissionLevel},
 };
 
@@ -1318,7 +1319,7 @@ impl Handler {
         if target_id == id || message.trim().is_empty() {
             return Err("A private message needs another player and a message.".into());
         }
-        let (spies, away) = {
+        let (spies, away, action_bar, sound) = {
             let mut state = self.state.lock().unwrap();
             if state.vanished.contains_key(&target_id) {
                 return Err("That player is not online.".into());
@@ -1338,6 +1339,8 @@ impl Handler {
             (
                 state.spies.clone(),
                 state.activity.get(&target_id).is_some_and(|a| a.away),
+                state.config.messages.private_message_action_bar,
+                state.config.messages.private_message_sound,
             )
         };
         for spy in spies {
@@ -1360,12 +1363,24 @@ impl Handler {
                 );
             }
         }
+        let sender_name = player.get_name();
         target.send_system_message(
             Accent::Message
-                .text(&format!("[{} → you] ", player.get_name()))
+                .text(&format!("[{sender_name} → you] "))
                 .add_child(crate::notice(message)),
             false,
         );
+        if action_bar {
+            target.send_system_message(
+                Accent::Message
+                    .text(&format!("[{sender_name}] "))
+                    .add_child(crate::notice(message)),
+                true,
+            );
+        }
+        if sound {
+            target.play_sound(Sound::ItemBookPageTurn, SoundCategory::Players, 0.3, 1.0);
+        }
         player.send_system_message(
             Accent::Message
                 .text(&format!("[You → {}] ", target.get_name()))

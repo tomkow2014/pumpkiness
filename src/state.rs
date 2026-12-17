@@ -41,6 +41,8 @@ pub struct TeleportConfig {
     pub warmup_seconds: u32,
     pub cooldown_seconds: u32,
     pub darkness: bool,
+    pub particles: bool,
+    pub sound: bool,
 }
 
 impl Default for TeleportConfig {
@@ -51,6 +53,8 @@ impl Default for TeleportConfig {
             warmup_seconds: 5,
             cooldown_seconds: 5,
             darkness: true,
+            particles: true,
+            sound: true,
         }
     }
 }
@@ -73,6 +77,8 @@ impl Default for ActivityConfig {
 #[serde(default)]
 pub struct MessageConfig {
     pub route_private_message_aliases: bool,
+    pub private_message_action_bar: bool,
+    pub private_message_sound: bool,
     pub motd: Vec<String>,
     pub rules: Vec<String>,
 }
@@ -81,6 +87,8 @@ impl Default for MessageConfig {
     fn default() -> Self {
         Self {
             route_private_message_aliases: true,
+            private_message_action_bar: true,
+            private_message_sound: true,
             motd: vec!["Welcome! Use /rules to see the server rules.".into()],
             rules: vec!["Respect other players and their builds.".into()],
         }

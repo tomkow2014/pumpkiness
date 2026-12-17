@@ -75,6 +75,26 @@ impl Location {
         Ok(location)
     }
 
+    /// Preview the landing block without loading chunks for a pending teleport.
+    pub fn arrival_point(mut self, server: &Server) -> Option<Self> {
+        let world = self.world(server).ok()?;
+        (self.x, self.y, self.z) = self.safe_position(&world).ok()?;
+        Some(self)
+    }
+
+    pub fn position(&self) -> Position {
+        (self.x, self.y, self.z)
+    }
+
+    pub fn within(&self, other: &Self, radius: f64) -> bool {
+        self.world == other.world
+            && self.dimension == other.dimension
+            && (self.x - other.x)
+                .hypot(self.y - other.y)
+                .hypot(self.z - other.z)
+                <= radius
+    }
+
     pub async fn teleport(&self, server: &Server, player: &Player) -> Result<(), String> {
         let world = self.world(server)?;
         let (x, _, z) = self.checked_position(&world)?;
