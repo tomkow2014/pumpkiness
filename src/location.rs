@@ -106,6 +106,24 @@ impl Location {
             return Err("The destination chunk is unavailable.".into());
         }
         let position = self.safe_position(&world)?;
+        self.move_player(server, player, world, position).await
+    }
+
+    // Staff can follow a flying player without snapping to the block below.
+    pub async fn teleport_exact(&self, server: &Server, player: &Player) -> Result<(), String> {
+        let world = self.world(server)?;
+        self.checked_position(&world)?;
+        self.move_player(server, player, world, self.position())
+            .await
+    }
+
+    async fn move_player(
+        &self,
+        server: &Server,
+        player: &Player,
+        world: World,
+        position: Position,
+    ) -> Result<(), String> {
         if player.get_health() <= 0.0 || server.get_player_by_uuid(player.get_id()).is_none() {
             return Err("The traveler is no longer available.".into());
         }

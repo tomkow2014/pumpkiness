@@ -16,6 +16,7 @@
 
 - **Homes and warps** — Save a base with `/sethome base`, click a name in `/homes` to return, or share a destination with the whole server.
 - **Teleport requests** — Ask to join a friend with `/tpa`. They can accept or decline in chat.
+- **Player names** — In any PumpkinEss command that takes an online player, press Tab to complete part of a visible name or press Enter to use a unique match directly. Matching ignores case and exact names take priority.
 - **Economy** — Send money with `/pay Alex 2.50` and check the leaderboard with `/baltop`.
 - **Chat and activity** — Message friends, ignore players and automatically mark idle players AFK.
 - **Staff tools** — Inspect inventories, heal players, enable flight and manage time and weather.
@@ -55,6 +56,11 @@ teleports:
   sound: true
 activity:
   afk_timeout_seconds: 300
+vanish:
+  join_vanished: false
+  chat: false
+  interactions: false
+  silent_chests: true
 messages:
   route_private_message_aliases: true
   private_message_action_bar: true
@@ -69,7 +75,8 @@ On startup, PumpkinEss migrates flat settings into these sections and keeps
 the original in `config.yml.bak`. If both formats specify the same setting,
 the grouped value wins.
 
-Teleports default to a five-second warmup and a five-second cooldown.
+Staff commands `/tp`, `/tphere` and `/tpall` are instant and save a `/back` location.
+Other teleports default to a five-second warmup and a five-second cooldown.
 Stand still while the waypoint counts down above the hotbar.
 The waypoint contracts as the screen dims briefly before the jump. Set
 `teleports.darkness` to `false` to disable dimming.
@@ -85,6 +92,14 @@ to `false` to mute it.
 Incoming private messages show `[name] message` above the hotbar and play a
 quiet page turn for the recipient. Set `messages.private_message_action_bar`
 or `messages.private_message_sound` to `false` to disable either cue.
+
+Set `vanish.join_vanished` to `true` to automatically hide players with
+`pumpkiness:command.vanish` whenever they join. Vanished players don't trigger
+public join or leave messages.
+
+Each time you enter vanish, the `vanish` settings apply. The action bar shows
+your current settings. Use `/vchat`, `/vinteract` or `/vchest` to toggle a setting for that session. Silent
+inspection shows a read-only snapshot even when other interactions are off.
 
 Set `afk_timeout_seconds` to `0` for manual AFK only, or `motd: []` to disable
 the welcome message. Changing `starting_balance` only affects new accounts.

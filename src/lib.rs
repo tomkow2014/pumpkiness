@@ -7,6 +7,7 @@ mod mobs;
 mod state;
 mod teleport;
 mod tools;
+mod vanish;
 
 use std::{
     path::Path,
@@ -17,9 +18,10 @@ use pumpkin_plugin_api::{
     Context, Player, Plugin, PluginMetadata, Server,
     common::{NamedColor, RgbColor},
     events::{
-        EntityTargetEvent, EntityTargetLivingEntityEvent, EventHandler, EventPriority, EventRef,
-        InventoryClickEvent, InventoryCloseEvent, PlayerAnimationEvent, PlayerChatEvent,
-        PlayerCommandPreprocessEvent, PlayerInteractEvent, PlayerJoinEvent, PlayerLeaveEvent,
+        BlockBreakEvent, BlockPlaceEvent, EntityTargetEvent, EntityTargetLivingEntityEvent,
+        EventHandler, EventPriority, EventRef, InventoryClickEvent, InventoryCloseEvent,
+        PacketReceivedEvent, PlayerAnimationEvent, PlayerChatEvent, PlayerCommandPreprocessEvent,
+        PlayerInteractEntityEvent, PlayerInteractEvent, PlayerJoinEvent, PlayerLeaveEvent,
     },
     permissions::FS_WRITE_DATA,
     register_plugin, scheduler,
@@ -61,23 +63,44 @@ impl Plugin for PumpkinEss {
             .config
             .messages
             .route_private_message_aliases;
+        let aliases = BuiltinAliases {
+            messages,
+            state: state.clone(),
+        };
+        context.register_event_handler::<PacketReceivedEvent, _>(
+            SuggestionAliases(messages),
+            EventPriority::High,
+            true,
+        );
         context.register_event_handler::<PlayerCommandPreprocessEvent, _>(
-            BuiltinAliases {
-                messages,
-                state: state.clone(),
-            },
+            aliases,
             EventPriority::Normal,
             true,
         );
         context.register_event_handler::<PlayerChatEvent, _>(
             PlayerEvents(state.clone()),
-            EventPriority::Normal,
-            false,
+            EventPriority::High,
+            true,
         );
         context.register_event_handler::<PlayerInteractEvent, _>(
             PlayerEvents(state.clone()),
-            EventPriority::Normal,
-            false,
+            EventPriority::Highest,
+            true,
+        );
+        context.register_event_handler::<BlockBreakEvent, _>(
+            PlayerEvents(state.clone()),
+            EventPriority::High,
+            true,
+        );
+        context.register_event_handler::<BlockPlaceEvent, _>(
+            PlayerEvents(state.clone()),
+            EventPriority::High,
+            true,
+        );
+        context.register_event_handler::<PlayerInteractEntityEvent, _>(
+            PlayerEvents(state.clone()),
+            EventPriority::High,
+            true,
         );
         context.register_event_handler::<PlayerAnimationEvent, _>(
             PlayerEvents(state.clone()),
@@ -96,12 +119,12 @@ impl Plugin for PumpkinEss {
         );
         context.register_event_handler::<PlayerJoinEvent, _>(
             PlayerEvents(state.clone()),
-            EventPriority::Normal,
-            false,
+            EventPriority::High,
+            true,
         );
         context.register_event_handler::<PlayerLeaveEvent, _>(
             PlayerEvents(state.clone()),
-            EventPriority::Normal,
+            EventPriority::High,
             true,
         );
         context.register_event_handler::<EntityTargetEvent, _>(
@@ -124,6 +147,7 @@ impl Plugin for PumpkinEss {
             let cleanup = cleanup.clone();
             async move {
                 tools::check_activity(&cleanup, &server);
+                vanish::refresh(&cleanup, &server);
                 let mut state = cleanup.lock().unwrap();
                 state.expire_requests();
                 state.teleports.expire_cooldowns();
@@ -161,6 +185,41 @@ struct BuiltinAliases {
     state: Shared,
 }
 
+// Native suggestions run before command preprocessing and include hidden players.
+struct SuggestionAliases(bool);
+
+impl EventHandler<PacketReceivedEvent> for SuggestionAliases {
+    async fn handle(&self, _: Server, handle: EventRef<'_, PacketReceivedEvent>) {
+        use pumpkin_plugin_api::{host::event::ServerboundPacket, java_packets as java};
+        let Ok(mut event) = handle.get() else { return };
+        if event.cancelled {
+            return;
+        }
+        let ServerboundPacket::Java(java::ServerboundPacket::SCommandSuggestion(request)) =
+            &event.packet
+        else {
+            return;
+        };
+        let Some((command, args)) = request.command.split_once(' ') else {
+            return;
+        };
+        // Same-width aliases preserve both packet lengths and completion offsets.
+        // Pumpkin applies changes to raw_payload, not the decoded packet view.
+        let alias = match command.to_ascii_lowercase().as_str() {
+            "/msg" if self.0 => "/epm",
+            "/tell" if self.0 => "/emsg",
+            "/w" if self.0 => "/m",
+            "/tp" if !args.contains('@') && args.matches(' ').count() <= 1 => "/to",
+            _ => return,
+        };
+        if event.raw_payload.ends_with(request.command.as_bytes()) {
+            let start = event.raw_payload.len() - request.command.len();
+            event.raw_payload[start..start + command.len()].copy_from_slice(alias.as_bytes());
+            let _ = handle.set(event);
+        }
+    }
+}
+
 impl EventHandler<PlayerCommandPreprocessEvent> for BuiltinAliases {
     async fn handle(&self, server: Server, handle: EventRef<'_, PlayerCommandPreprocessEvent>) {
         let Ok(mut event) = handle.get() else { return };
@@ -177,6 +236,9 @@ impl EventHandler<PlayerCommandPreprocessEvent> for BuiltinAliases {
             let args = rest.split_whitespace().collect::<Vec<_>>();
             match command[..end].to_ascii_lowercase().as_str() {
                 "list" if args.is_empty() => event.command = "ls".into(),
+                "tp" if args.len() <= 2 && !rest.contains('@') => {
+                    event.command = format!("etp{rest}")
+                }
                 "msg" | "tell" | "w" if self.messages => event.command = format!("emsg{rest}"),
                 "i" | "ei" => event.command = format!("eitem{rest}"),
                 "gamemode" if !rest.contains('@') && args.len() <= 2 => {
@@ -210,14 +272,6 @@ impl EventHandler<PlayerCommandPreprocessEvent> for BuiltinAliases {
 
 struct PlayerEvents(Shared);
 
-impl EventHandler<PlayerInteractEvent> for PlayerEvents {
-    async fn handle(&self, server: Server, handle: EventRef<'_, PlayerInteractEvent>) {
-        if let Ok(event) = handle.get() {
-            tools::return_from_afk(&self.0, &server, &event.player);
-        }
-    }
-}
-
 impl EventHandler<PlayerAnimationEvent> for PlayerEvents {
     async fn handle(&self, server: Server, handle: EventRef<'_, PlayerAnimationEvent>) {
         if let Ok(event) = handle.get() {
@@ -228,9 +282,18 @@ impl EventHandler<PlayerAnimationEvent> for PlayerEvents {
 
 impl EventHandler<PlayerChatEvent> for PlayerEvents {
     async fn handle(&self, server: Server, handle: EventRef<'_, PlayerChatEvent>) {
-        if let Ok(event) = handle.get()
+        if let Ok(mut event) = handle.get()
             && !event.cancelled
         {
+            if self.vanish_settings(&event.player).is_some_and(|s| !s.chat) {
+                warn(
+                    &event.player,
+                    "Public chat is disabled while vanished. Use /vchat on.",
+                );
+                event.cancelled = true;
+                let _ = handle.set(event);
+                return;
+            }
             tools::return_from_afk(&self.0, &server, &event.player);
         }
     }
@@ -267,11 +330,17 @@ impl EventHandler<EntityTargetLivingEntityEvent> for PlayerEvents {
 
 impl EventHandler<PlayerJoinEvent> for PlayerEvents {
     async fn handle(&self, server: Server, handle: EventRef<'_, PlayerJoinEvent>) {
-        let Ok(event) = handle.get() else { return };
-        if event.cancelled {
-            return;
-        }
+        let Ok(mut event) = handle.get() else { return };
         extras::hide_on_join(&self.0, &server, &event.player);
+        let join_vanished = self.0.lock().unwrap().config.vanish.join_vanished;
+        if join_vanished
+            && event
+                .player
+                .has_permission("pumpkiness:command.vanish".into())
+                .await
+        {
+            extras::set_vanish(&self.0, &server, &event.player, Some(true)).await;
+        }
         tools::return_from_afk(&self.0, &server, &event.player);
         if let Err(error) = economy::balance(&self.0, &event.player) {
             use pumpkin_plugin_api::logging::{LogLevel, log};
@@ -280,6 +349,11 @@ impl EventHandler<PlayerJoinEvent> for PlayerEvents {
         let motd = self.0.lock().unwrap().config.messages.motd.clone();
         for line in motd {
             tell(&event.player, line);
+        }
+        // Pumpkin's join and leave events cancel only the public announcement.
+        if self.vanish_settings(&event.player).is_some() {
+            event.cancelled = true;
+            let _ = handle.set(event);
         }
     }
 }
@@ -290,7 +364,7 @@ impl EventHandler<PlayerLeaveEvent> for PlayerEvents {
         let id = player_id(&event.player);
         let previous = self.0.lock().unwrap().vanished.get(&id).copied();
         if let Some(previous) = previous {
-            event.leave_message = TextComponent::text("");
+            event.cancelled = true;
             extras::visibility(&server, &event.player, false, previous);
         }
         teleport::cancel_for_disconnect(&self.0, &server, &id);

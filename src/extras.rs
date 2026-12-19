@@ -15,6 +15,9 @@ pub enum Extra {
     Mob,
     God,
     Vanish,
+    VChat,
+    VInteract,
+    VChest,
     SocialSpy,
     Seen,
     Whois,
@@ -54,6 +57,8 @@ pub fn hide_on_join(shared: &Shared, server: &Server, viewer: &Player) {
 #[derive(Clone, Copy)]
 pub struct BeforeVanish {
     pub entity_id: u32,
+    pub settings: crate::state::VanishConfig,
+    pub status_after: std::time::Instant,
     invisible: bool,
     flying: bool,
     flight: bool,
@@ -62,11 +67,13 @@ pub struct BeforeVanish {
 }
 
 impl BeforeVanish {
-    fn capture(player: &Player) -> Self {
+    fn capture(player: &Player, settings: crate::state::VanishConfig) -> Self {
         let abilities = player.get_abilities();
         let entity = player.as_entity();
         Self {
             entity_id: entity.get_id(),
+            settings,
+            status_after: std::time::Instant::now(),
             invisible: entity.is_invisible(),
             flying: abilities.flying,
             flight: abilities.allow_flying,
@@ -222,7 +229,7 @@ impl Extra {
             }
             Self::Seen => return seen(shared, sender, server, arg.unwrap()),
             Self::Whois => {
-                let target = online(server, arg.unwrap())?;
+                let target = online(shared, server, arg.unwrap())?;
                 let (x, y, z) = target.get_position();
                 let id = player_id(&target);
                 let hidden = shared.lock().unwrap().vanished.contains_key(&id);
@@ -265,6 +272,32 @@ impl Extra {
             .as_player()
             .ok_or("This command requires an in-game player.")?;
         match self {
+            Self::VChat | Self::VInteract | Self::VChest => {
+                let requested = arg
+                    .map(|value| toggle(value).ok_or("Specify on or off."))
+                    .transpose()?;
+                let id = player_id(&player);
+                let mut state = shared.lock().unwrap();
+                let session = state
+                    .vanished
+                    .get_mut(&id)
+                    .ok_or("Enable vanish first with /v on.")?;
+                let settings = &mut session.settings;
+                let (label, value) = match self {
+                    Self::VChat => ("Public chat", &mut settings.chat),
+                    Self::VInteract => ("World interactions", &mut settings.interactions),
+                    Self::VChest => ("Silent chest inspection", &mut settings.silent_chests),
+                    _ => unreachable!(),
+                };
+                *value = requested.unwrap_or(!*value);
+                let enabled = *value;
+                let session = *session;
+                drop(state);
+                crate::vanish::show_status(&player, session);
+                sender.send_system_message(
+                    Accent::Utility.sentence(&format!("{label} while vanished: "), status(enabled)),
+                );
+            }
             Self::SocialSpy => {
                 let id = player_id(&player);
                 let mut state = shared.lock().unwrap();
@@ -366,7 +399,7 @@ impl Extra {
             _ => return Err("Specify one player and optionally on or off.".into()),
         };
         let target = match name {
-            Some(name) => online(server, name)?,
+            Some(name) => online(shared, server, name)?,
             None => sender
                 .as_player()
                 .ok_or("Specify a player from the console.")?,
@@ -386,28 +419,10 @@ impl Extra {
             target.set_invulnerable(enabled);
             ("God mode", enabled)
         } else {
-            let snapshot = BeforeVanish::capture(&target);
-            let (previous, enabled, current) = {
-                let mut state = shared.lock().unwrap();
-                let previous = state.vanished.get(&id).copied();
-                let current = previous.is_some();
-                let enabled = requested.unwrap_or(!current);
-                if enabled {
-                    state.vanished.entry(id.clone()).or_insert(snapshot);
-                    state.inspections.retain(|_, view| view.target != id);
-                    state
-                        .requests
-                        .retain(|(from, to), _| from != &id && to != &id);
-                } else {
-                    state.vanished.remove(&id);
-                }
-                (previous, enabled, current)
-            };
-            if enabled != current {
-                visibility(server, &target, enabled, previous.unwrap_or(snapshot));
-                sync_equipment(shared, server, &target, enabled).await;
-            }
-            ("Vanish", enabled)
+            (
+                "Vanish",
+                set_vanish(shared, server, &target, requested).await,
+            )
         };
         target.send_system_message(
             Accent::Utility.sentence(&format!("{label} "), status(enabled)),
@@ -423,21 +438,49 @@ impl Extra {
     }
 }
 
+pub async fn set_vanish(
+    shared: &Shared,
+    server: &Server,
+    target: &Player,
+    requested: Option<bool>,
+) -> bool {
+    let id = player_id(target);
+    let defaults = shared.lock().unwrap().config.vanish;
+    let snapshot = BeforeVanish::capture(target, defaults);
+    let previous = {
+        let mut state = shared.lock().unwrap();
+        let previous = state.vanished.get(&id).copied();
+        if requested == Some(previous.is_some()) {
+            return previous.is_some();
+        }
+        if previous.is_none() {
+            state.vanished.insert(id.clone(), snapshot);
+            state.inspections.retain(|_, view| view.target != id);
+            state
+                .requests
+                .retain(|(from, to), _| from != &id && to != &id);
+        } else {
+            state.vanished.remove(&id);
+        }
+        previous
+    };
+    let enabled = previous.is_none();
+    visibility(server, target, enabled, previous.unwrap_or(snapshot));
+    if enabled {
+        crate::vanish::show_status(target, snapshot);
+    } else if previous.is_some_and(|s| s.status_after <= std::time::Instant::now()) {
+        target.send_system_message(notice(""), true);
+    }
+    sync_equipment(shared, server, target, enabled).await;
+    enabled
+}
+
 fn seen(
     shared: &Shared,
     sender: &CommandSender,
     server: &Server,
     name: &str,
 ) -> Result<(), String> {
-    if let Some(player) = server.get_player_by_name(name) {
-        let id = player_id(&player);
-        if !shared.lock().unwrap().vanished.contains_key(&id) {
-            sender.send_system_message(
-                Accent::Utility.sentence(&format!("{} is ", player.get_name()), "online"),
-            );
-            return Ok(());
-        }
-    }
     let last = shared
         .lock()
         .unwrap()
@@ -446,8 +489,26 @@ fn seen(
         .values()
         .filter(|entry| entry.name.eq_ignore_ascii_case(name))
         .max_by_key(|entry| entry.logout)
-        .cloned()
-        .ok_or("No logout recorded for that player yet.")?;
+        .cloned();
+    // An exact logout record takes priority over partial online matches.
+    let player = if last.is_some() {
+        server.get_player_by_name(name).filter(|player| {
+            !shared
+                .lock()
+                .unwrap()
+                .vanished
+                .contains_key(&player_id(player))
+        })
+    } else {
+        crate::commands::visible_match(shared, server, name)?
+    };
+    if let Some(player) = player {
+        sender.send_system_message(
+            Accent::Utility.sentence(&format!("{} is ", player.get_name()), "online"),
+        );
+        return Ok(());
+    }
+    let last = last.ok_or("No logout recorded for that player yet.")?;
     let elapsed = now().saturating_sub(last.logout);
     let ago = match elapsed {
         0..60 => format!("{elapsed}s"),

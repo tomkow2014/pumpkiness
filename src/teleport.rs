@@ -11,7 +11,7 @@ use pumpkin_plugin_api::{
     uuid,
 };
 
-use crate::{Accent, Shared, location::Location, notice, player_id, warn};
+use crate::{Accent, Shared, location::Location, notice, player_id, vanish::notification, warn};
 
 #[derive(Default)]
 pub struct Teleports {
@@ -130,6 +130,7 @@ fn progress(remaining: Duration, total: Duration) -> Frame {
 }
 
 fn waypoint(
+    shared: &Shared,
     player: &Player,
     label: &str,
     accent: Accent,
@@ -145,13 +146,14 @@ fn waypoint(
         let trail = position * left * left / (TRACK * TRACK);
         let start = if trail == 0 { "" } else { "◆" };
         let end = if closing <= TRACK / 2 { "1s" } else { "«" };
-        player.send_system_message(
+        notification(
+            shared,
+            player,
             notice(start)
                 .add_child(accent.text(&"-".repeat(trail)))
                 .add_child(notice("»  "))
                 .add_child(accent.text(label))
                 .add_child(notice(&format!("  {end}"))),
-            true,
         );
         return;
     }
@@ -160,7 +162,7 @@ fn waypoint(
         .add_child(notice(&"-".repeat(TRACK - 1 - position)))
         .add_child(accent.text(&format!("  {label}")))
         .add_child(notice(&format!("  {seconds}s")));
-    player.send_system_message(line, true);
+    notification(shared, player, line);
 }
 
 async fn dim(player: &Player, remaining: Duration) {
@@ -182,13 +184,14 @@ async fn dim(player: &Player, remaining: Duration) {
         .await;
 }
 
-fn interrupted(player: &Player, position: usize, reason: &str, detail: &str) {
-    player.send_system_message(
+fn interrupted(shared: &Shared, player: &Player, position: usize, reason: &str, detail: &str) {
+    notification(
+        shared,
+        player,
         Accent::Error
             .text(&format!("◆{}X", "-".repeat(position)))
             .add_child(notice(&"-".repeat(TRACK - 1 - position)))
             .add_child(Accent::Error.text(&format!("  {reason}"))),
-        true,
     );
     warn(player, detail);
 }
@@ -242,7 +245,7 @@ pub async fn start(
             teleports.pending.insert(id, pending);
             drop(state);
             traveler.send_system_message(notice("Stand still to teleport."), false);
-            waypoint(traveler, &label, accent, frame);
+            waypoint(shared, traveler, &label, accent, frame);
             return Ok(());
         }
         teleports.in_flight.insert(id.clone());
@@ -274,7 +277,7 @@ pub async fn tick(shared: &Shared, server: &Server) {
         };
         if let Some((reason, message)) = cancellation {
             if let Some(pending) = remove_pending(shared, &id, ready_at) {
-                interrupted(&traveler, pending.frame.position, reason, message);
+                interrupted(shared, &traveler, pending.frame.position, reason, message);
             }
             continue;
         }
@@ -301,7 +304,7 @@ pub async fn tick(shared: &Shared, server: &Server) {
             let (label, accent) = current.destination.waypoint();
             let label = label.to_owned();
             drop(state);
-            waypoint(&traveler, &label, accent, frame);
+            waypoint(shared, &traveler, &label, accent, frame);
             if let Some(destination) = preview
                 && let Ok((location, _, _)) = destination.resolve(shared, server)
             {
@@ -323,6 +326,7 @@ pub async fn tick(shared: &Shared, server: &Server) {
             };
             if let Err(error) = finish(shared, server, &traveler, id, pending).await {
                 interrupted(
+                    shared,
                     &traveler,
                     TRACK - 1,
                     "Teleport failed",
@@ -349,6 +353,7 @@ pub fn cancel_for_disconnect(shared: &Shared, server: &Server, id: &str) {
     for (id, position) in cancelled {
         if let Some(traveler) = online(server, &id) {
             interrupted(
+                shared,
                 &traveler,
                 position,
                 "Target disconnected",
@@ -360,6 +365,45 @@ pub fn cancel_for_disconnect(shared: &Shared, server: &Server, id: &str) {
 
 fn remove_pending(shared: &Shared, id: &str, ready_at: Instant) -> Option<Pending> {
     shared.lock().unwrap().teleports.take_pending(id, ready_at)
+}
+
+pub async fn direct(
+    shared: &Shared,
+    server: &Server,
+    traveler: &Player,
+    host: &Player,
+) -> Result<(), String> {
+    let id = player_id(traveler);
+    let host_id = player_id(host);
+    if id == host_id {
+        return Err("Choose two different players.".into());
+    }
+    if host.get_health() <= 0.0 || server.get_player_by_uuid(host.get_id()).is_none() {
+        return Err("The destination player is unavailable.".into());
+    }
+    let origin = Location::of(traveler);
+    let destination = Location::of(host);
+    {
+        let mut state = shared.lock().unwrap();
+        if !state.teleports.in_flight.insert(id.clone()) {
+            return Err("A teleport is already in progress.".into());
+        }
+        state.teleports.pending.remove(&id);
+    }
+    let result = destination.teleport_exact(server, traveler).await;
+    let mut state = shared.lock().unwrap();
+    state.teleports.in_flight.remove(&id);
+    result?;
+    let hidden = state.vanished.contains_key(&host_id);
+    drop(state);
+    arrival(shared, server, traveler, id, origin);
+    let message = if hidden {
+        notice("Teleported.")
+    } else {
+        Accent::Teleport.sentence("Teleported to ", &host.get_name())
+    };
+    traveler.send_system_message(message, false);
+    Ok(())
 }
 
 async fn finish(
@@ -387,28 +431,11 @@ async fn finish(
             Instant::now() + Duration::from_secs(cooldown.into()),
         );
     }
-    let visible = state.config.teleports.particles && !state.vanished.contains_key(&id);
-    let sound = state.config.teleports.sound;
-    state.back.insert(id, pending.origin.clone());
     drop(state);
-    if sound {
-        traveler.play_sound(
-            Sound::EntityPlayerTeleport,
-            SoundCategory::Players,
-            0.65,
-            1.0,
-        );
-    }
-    if visible {
-        particles(
-            server,
-            &pending.origin,
-            Some(&Location::of(traveler)),
-            Portal::Burst,
-        );
-    }
+    arrival(shared, server, traveler, id, pending.origin);
     if pending.frame.seconds != 0 {
         waypoint(
+            shared,
             traveler,
             &label,
             accent,
@@ -421,6 +448,30 @@ async fn finish(
     }
     traveler.send_system_message(accent.sentence("Teleported to ", &label), false);
     Ok(())
+}
+
+fn arrival(shared: &Shared, server: &Server, traveler: &Player, id: String, origin: Location) {
+    let mut state = shared.lock().unwrap();
+    let visible = state.config.teleports.particles && !state.vanished.contains_key(&id);
+    let sound = state.config.teleports.sound;
+    state.back.insert(id, origin.clone());
+    drop(state);
+    if sound {
+        traveler.play_sound(
+            Sound::EntityPlayerTeleport,
+            SoundCategory::Players,
+            0.65,
+            1.0,
+        );
+    }
+    if visible {
+        particles(
+            server,
+            &origin,
+            Some(&Location::of(traveler)),
+            Portal::Burst,
+        );
+    }
 }
 
 pub fn online(server: &Server, id: &str) -> Option<Player> {

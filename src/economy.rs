@@ -176,7 +176,7 @@ impl Economy {
                 if cents == 0 && op != "set" {
                     return Err("Enter at least $0.01, or use /eco set <player> 0.".into());
                 }
-                let target = online(server, args[1])?;
+                let target = online(shared, server, args[1])?;
                 balance(shared, &target)?;
                 let id = player_id(&target);
                 let new = shared.lock().unwrap().update(|saved| {

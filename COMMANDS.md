@@ -31,6 +31,15 @@ Player `/list` commands use PumpkinEss. From the console, use `/ls` for the plug
 | `/setspawn` | Set the destination for `/spawn`. | `pumpkiness:command.setspawn` | OP |
 | `/back` | Undo your last PumpkinEss teleport this session. | `pumpkiness:command.back` | All |
 | `/top` | Move to the surface above you. | `pumpkiness:command.top` | OP |
+| `/tp [player] <destination>` | Teleport yourself or another player to the destination player. | `pumpkiness:command.tp` | OP |
+| `/tphere <player>` | Bring a player to you. | `pumpkiness:command.tphere` | OP |
+| `/tpall [player]` | Bring all other visible players to you or a specified player. | `pumpkiness:command.tpall` | OP |
+
+These three staff commands also require `minecraft:command.teleport`. They move
+players immediately to the exact location, even in midair, and save each
+traveler's previous location for `/back`. Coordinate and selector forms of
+`/tp` still use Pumpkin. From the console use `/etp <player> <destination>`
+or `/tpall <player>`.
 
 ## Teleport requests
 
@@ -70,6 +79,10 @@ You can also accept or decline in chat. If several requests are pending, specify
 By default, `/msg`, `/tell` and `/w` use `/emsg` and its permission. Set
 `route_private_message_aliases: false` under `messages` to use Pumpkin's own commands instead.
 
+Vanished players still receive messages sent to their full name or through an
+existing `/reply` conversation. The sender sees the offline error. Partial
+names and Tab completion exclude vanished players, and `/ignore` still applies.
+
 ## Player tools
 
 | Command | What it does | Permission | Default |
@@ -94,7 +107,19 @@ By default, `/msg`, `/tell` and `/w` use `/emsg` and its permission. Set
 | `/invsee <player>` | View a player's inventory. | `pumpkiness:command.invsee` | OP |
 | `/invsee` editing | Move items in another player's inventory. Also requires viewing access. | `pumpkiness:command.invsee.edit` | OP |
 | `/vanish [player] [on\|off]` | Hide a player for this session. | `pumpkiness:command.vanish` | OP |
+| `/vchat [on\|off]` | Allow public chat while vanished. Off by default. Commands and private messages still work. | `pumpkiness:command.vanish` | OP |
+| `/vinteract [on\|off]` | Allow breaking, placing, using blocks and items, and interacting with or attacking entities. Off by default. | `pumpkiness:command.vanish` | OP |
+| `/vchest [on\|off]` | Inspect chests without opening them. On by default. | `pumpkiness:command.vanish` | OP |
 | `/socialspy [on\|off]` | Monitor PumpkinEss private messages. | `pumpkiness:command.socialspy` | OP |
+
+With `vanish.join_vanished: true`, players with `pumpkiness:command.vanish`
+join hidden. Joining or leaving while vanished skips the public announcement.
+
+Omit `on` or `off` to toggle a setting. These settings apply to your current
+vanish session. The action bar shows your settings, temporarily giving way to
+private messages and teleport feedback. Silent inspection works even with interactions off. Right-click
+a chest, double chest, trapped chest or ender chest for a read-only snapshot.
+Reopen it to refresh. To move items normally, use `/vinteract on` and `/vchest off`.
 
 While vanished, equipment changes can briefly show. Native command suggestions and other plugins can still reveal player names.
 
@@ -127,6 +152,7 @@ Pumpkin also checks the underlying `/gamemode`, `/time` or `/weather` permission
 | `/delwarp` | `/rmwarp`, `/removewarp` |
 | `/back` | `/return` |
 | `/top` | `/etop`, `/surface` |
+| `/tp` | `/etp`, `/to` |
 | `/tpa` | `/call`, `/tpask` |
 | `/tpahere` | `/callhere` |
 | `/tpaccept` | `/tpyes`, `/tpaaccept` |
@@ -137,7 +163,7 @@ Pumpkin also checks the underlying `/gamemode`, `/time` or `/weather` permission
 | `/balancetop` | `/baltop`, `/moneytop` |
 | `/pay` | `/sendmoney` |
 | `/eco` | `/economy` |
-| `/emsg` | `/pm`, `/m`, `/whisper` |
+| `/emsg` | `/pm`, `/epm`, `/m`, `/whisper` |
 | `/reply` | `/r` |
 | `/seen` | `/lastseen`, `/eseen` |
 | `/ping` | `/latency` |

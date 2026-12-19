@@ -17,6 +17,27 @@ pub struct Config {
     pub teleports: TeleportConfig,
     pub activity: ActivityConfig,
     pub messages: MessageConfig,
+    pub vanish: VanishConfig,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(default)]
+pub struct VanishConfig {
+    pub join_vanished: bool,
+    pub chat: bool,
+    pub interactions: bool,
+    pub silent_chests: bool,
+}
+
+impl Default for VanishConfig {
+    fn default() -> Self {
+        Self {
+            join_vanished: false,
+            chat: false,
+            interactions: false,
+            silent_chests: true,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]

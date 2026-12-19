@@ -7,12 +7,14 @@ use pumpkin_plugin_api::{Server, command::CommandSender};
 fn category(action: Action) -> &'static str {
     match action {
         SetHome | Home | Homes | DelHome | SetWarp | Warp | DelWarp | SetSpawn | Spawn | Back
-        | Top => "travel",
+        | Top | Tp | TpHere | TpAll => "travel",
         Tpa | TpaHere | TpaAll | Accept | Deny | Cancel => "requests",
         Money(_) => "economy",
         Msg | Reply | Ignore | Utility(Afk | Seen) => "chat",
         Help | List | Ping | Motd | Rules => "info",
-        Utility(InvSee | God | Vanish | SocialSpy | Whois | Near) => "moderation",
+        Utility(InvSee | God | Vanish | VChat | VInteract | VChest | SocialSpy | Whois | Near) => {
+            "moderation"
+        }
         Gm | Mode(_) | Native(_) | Utility(Mob) => "world",
         Heal | Feed | Fly | Utility(Book | EditSign | Hat | Item | EnderChest) => "tools",
     }
@@ -20,13 +22,14 @@ fn category(action: Action) -> &'static str {
 
 pub(super) fn usage(action: Action, name: &str, arguments: &[&str], optional: bool) -> String {
     match action {
+        Tp => "/tp [player] <destination>".into(),
         Money(Economy::Eco) => "/eco <give|take|set> <player> <amount>".into(),
         Gm => "/gm <s|c|a|sp> [player]".into(),
         Utility(Item) => "/item <item> [amount]".into(),
         Utility(Mob) => "/mob <mob> [amount]".into(),
         Utility(God | Vanish) => format!("/{name} [player] [on|off]"),
         Utility(Hat) => "/hat [remove]".into(),
-        Utility(SocialSpy) => "/socialspy [on|off]".into(),
+        Utility(SocialSpy | VChat | VInteract | VChest) => format!("/{name} [on|off]"),
         Utility(EditSign) => "/editsign [front|back]".into(),
         _ if arguments.is_empty() => format!("/{name}"),
         _ if optional => format!("/{name} [{}]", arguments.join("] [")),
@@ -48,13 +51,17 @@ pub(super) async fn available(
             continue;
         }
         if !sender
-            .has_permission(format!("pumpkiness:command.{name}"))
+            .has_permission(format!(
+                "pumpkiness:command.{}",
+                action.permission_name(name)
+            ))
             .await
         {
             continue;
         }
         let native = match action {
             Gm | Mode(_) => Some("gamemode"),
+            Tp | TpHere | TpAll => Some("teleport"),
             Native(cmd) => cmd.split_whitespace().next(),
             Utility(Item) => Some("give"),
             Utility(Mob) => Some("summon"),

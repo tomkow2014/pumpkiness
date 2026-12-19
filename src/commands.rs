@@ -39,6 +39,9 @@ enum Action {
     SetSpawn,
     Spawn,
     Back,
+    Tp,
+    TpHere,
+    TpAll,
     Tpa,
     TpaHere,
     TpaAll,
@@ -65,11 +68,20 @@ enum Action {
 use Action::*;
 
 impl Action {
+    fn permission_name(self, name: &str) -> &str {
+        match self {
+            Utility(VChat | VInteract | VChest) => "vanish",
+            _ => name,
+        }
+    }
+
     fn accent(self) -> Accent {
         match self {
             SetHome | DelHome | Home | Homes => Accent::Home,
             SetWarp | DelWarp | Warp | SetSpawn | Spawn => Accent::Warp,
-            Back | Top | Tpa | TpaHere | TpaAll | Accept | Deny | Cancel => Accent::Teleport,
+            Back | Top | Tp | TpHere | TpAll | Tpa | TpaHere | TpaAll | Accept | Deny | Cancel => {
+                Accent::Teleport
+            }
             Msg | Reply | Ignore | Utility(SocialSpy) => Accent::Message,
             Money(_) => Accent::Economy,
             _ => Accent::Utility,
@@ -99,6 +111,30 @@ fn definitions() -> &'static [Definition] {
         (List, "ls", "List online players", &[], false, false),
         (Gm, "gm", "Change game mode", &["mode"], false, true),
         (Top, "top", "Teleport to the surface", &[], false, true),
+        (
+            Tp,
+            "tp",
+            "Teleport to a player or move one player to another",
+            &["player", "destination"],
+            true,
+            true,
+        ),
+        (
+            TpHere,
+            "tphere",
+            "Bring a player to you",
+            &["player"],
+            false,
+            true,
+        ),
+        (
+            TpAll,
+            "tpall",
+            "Bring everyone to you or a player",
+            &["player"],
+            true,
+            true,
+        ),
         (Utility(Afk), "afk", "Toggle away status", &[], false, false),
         (
             Utility(Book),
@@ -153,6 +189,30 @@ fn definitions() -> &'static [Definition] {
             "vanish",
             "Hide from other players",
             &["options"],
+            true,
+            true,
+        ),
+        (
+            Utility(VChat),
+            "vchat",
+            "Toggle public chat while vanished",
+            &["toggle"],
+            true,
+            true,
+        ),
+        (
+            Utility(VInteract),
+            "vinteract",
+            "Toggle world interactions while vanished",
+            &["toggle"],
+            true,
+            true,
+        ),
+        (
+            Utility(VChest),
+            "vchest",
+            "Toggle silent chest inspection while vanished",
+            &["toggle"],
             true,
             true,
         ),
@@ -477,17 +537,20 @@ pub async fn register(context: &Context, state: &Shared) -> Result<(), String> {
         children: vec![],
     })?;
     for &(action, name, description, arguments, optional, admin) in definitions() {
-        let permission = format!("pumpkiness:command.{name}");
-        context.register_permission(&Permission {
-            node: permission.clone(),
-            description: description.into(),
-            default: if admin {
-                PermissionDefault::Op(PermissionLevel::Two)
-            } else {
-                PermissionDefault::Allow
-            },
-            children: vec![],
-        })?;
+        let node = action.permission_name(name);
+        let permission = format!("pumpkiness:command.{node}");
+        if node == name {
+            context.register_permission(&Permission {
+                node: permission.clone(),
+                description: description.into(),
+                default: if admin {
+                    PermissionDefault::Op(PermissionLevel::Two)
+                } else {
+                    PermissionDefault::Allow
+                },
+                children: vec![],
+            })?;
+        }
 
         let aliases: &[&str] = match action {
             Money(Economy::Balance) => &["bal", "money"],
@@ -526,12 +589,14 @@ pub async fn register(context: &Context, state: &Shared) -> Result<(), String> {
             Accept => &["tpyes", "tpaaccept"],
             Deny => &["tpno", "tpadeny"],
             Cancel => &["tpcancel"],
-            Msg => &["pm", "m", "whisper"],
+            Tp => &["to"],
+            Msg => &["pm", "epm", "m", "whisper"],
             Reply => &["r"],
             Native("weather clear") => &["clearweather"],
             _ => &[],
         };
-        let mut names = vec![name.into()];
+        // Pumpkin owns /tp. Player name forms are routed here by BuiltinAliases.
+        let mut names = vec![if matches!(action, Tp) { "etp" } else { name }.into()];
         names.extend(aliases.iter().map(|&alias| alias.to_owned()));
         let mut command = Command::new(&names, description);
         let handler = |count| Handler {
@@ -605,6 +670,17 @@ impl CommandSuggestionHandler for Handler {
             .unwrap_or(("", &request.remaining));
         let prefix = token.to_ascii_lowercase();
         let mut values = Vec::new();
+        let second = !previous.is_empty();
+        if matches!(argument, "player" | "destination" | "options") && !second
+            || argument == "mode" && second
+        {
+            for (_, name) in matching_players(&self.state, &server, token) {
+                values.push(CommandSuggestion {
+                    value: name,
+                    tooltip: None,
+                });
+            }
+        }
         let mut add = |value: &str| {
             if value.to_ascii_lowercase().starts_with(&prefix) {
                 values.push(CommandSuggestion {
@@ -613,15 +689,6 @@ impl CommandSuggestionHandler for Handler {
                 });
             }
         };
-        let second = !previous.is_empty();
-        if matches!(argument, "player" | "options") && !second || argument == "mode" && second {
-            let hidden = self.state.lock().unwrap().vanished.clone();
-            for player in server.get_all_players() {
-                if !hidden.contains_key(&player_id(&player)) {
-                    add(&player.get_name());
-                }
-            }
-        }
         match argument {
             "category" => {
                 for category in directory::available(&sender, None).await.keys() {
@@ -687,7 +754,9 @@ impl CommandHandler for Handler {
         server: Server,
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        if self.count < self.arguments.len() && !self.optional {
+        if self.count < self.arguments.len() && !self.optional
+            || matches!(self.action, Tp) && self.count == 0
+        {
             let usage = directory::usage(self.action, self.name, self.arguments, self.optional);
             sender.send_system_message(self.action.accent().labeled("Usage: ", &usage));
             return Ok(0);
@@ -724,7 +793,7 @@ impl Handler {
     ) -> Result<(), String> {
         let target = match name {
             Some(name) if matches!(self.action, Ping) => visible(&self.state, server, name)?,
-            Some(name) => online(server, name)?,
+            Some(name) => online(&self.state, server, name)?,
             None => sender
                 .as_player()
                 .ok_or_else(|| format!("Use /{} <player> from the console.", self.name))?,
@@ -807,6 +876,7 @@ impl Handler {
         let accent = self.action.accent();
         match self.action {
             Help => return directory::help(sender, args).await,
+            Tp | TpHere | TpAll => return self.direct(sender, server, args).await,
             List => {
                 directory::players(&self.state, sender, server);
                 return Ok(());
@@ -856,7 +926,7 @@ impl Handler {
             };
             let (mode, label) = gamemode(mode)?;
             let target = match name {
-                Some(name) => online(server, name)?,
+                Some(name) => online(&self.state, server, name)?,
                 None => sender
                     .as_player()
                     .ok_or("Specify a player from the console.")?,
@@ -1059,7 +1129,8 @@ impl Handler {
                 feedback(sender, "Teleport request cancelled.");
             }
             Msg => {
-                self.message(server, &player, &id, &online(server, args[0])?, args[1])
+                let target = online(&self.state, server, args[0])?;
+                self.message(server, &player, &id, &target, args[1], Some(args[0]))
                     .await?
             }
             Reply => {
@@ -1073,7 +1144,8 @@ impl Handler {
                     .ok_or("You have no recent private conversation.")?;
                 let target =
                     online_id(server, &target).ok_or("That player is no longer online.")?;
-                self.message(server, &player, &id, &target, args[0]).await?;
+                self.message(server, &player, &id, &target, args[0], None)
+                    .await?;
             }
             Ignore => {
                 let target = visible(&self.state, server, args[0])?;
@@ -1101,7 +1173,7 @@ impl Handler {
                     .send_system_message(accent.sentence(&format!("{verb} "), &target.get_name()));
             }
             Rules | Motd | DelWarp | Gm | Mode(_) | Native(_) | Money(_) | Heal | Feed | Fly
-            | Ping | Utility(_) | Help | List => {
+            | Ping | Utility(_) | Help | List | Tp | TpHere | TpAll => {
                 unreachable!("handled before the player check")
             }
         }
@@ -1159,6 +1231,69 @@ impl Handler {
                 .ok_or_else(|| "You have no previous plugin teleport.".into()),
             _ => unreachable!("only teleport commands have a destination"),
         }
+    }
+
+    async fn direct(
+        &self,
+        sender: &CommandSender,
+        server: &Server,
+        args: &[&str],
+    ) -> Result<(), String> {
+        if !sender
+            .has_permission("minecraft:command.teleport".into())
+            .await
+        {
+            return Err("You don't have permission to teleport players.".into());
+        }
+        let lookup = |name: &str| visible(&self.state, server, name);
+        let here = || {
+            sender
+                .as_player()
+                .ok_or("Specify a destination player from the console.")
+        };
+        let (traveler, host) = match (self.action, args) {
+            (Tp, [name]) => (here()?, lookup(name)?),
+            (Tp, [from, to]) => (lookup(from)?, lookup(to)?),
+            (TpHere, [name]) => (lookup(name)?, here()?),
+            (TpAll, _) => {
+                let host = match args.first() {
+                    Some(name) => lookup(name)?,
+                    None => here()?,
+                };
+                let host_id = player_id(&host);
+                let mut moved = 0;
+                let mut failed = 0;
+                for (player, _) in matching_players(&self.state, server, "") {
+                    if player_id(&player) == host_id {
+                        continue;
+                    }
+                    match teleport::direct(&self.state, server, &player, &host).await {
+                        Ok(()) => moved += 1,
+                        Err(_) => failed += 1,
+                    }
+                }
+                feedback(
+                    sender,
+                    format!(
+                        "Teleported {moved} player(s) to {}. Failed: {failed}.",
+                        host.get_name()
+                    ),
+                );
+                return Ok(());
+            }
+            _ => unreachable!(),
+        };
+        teleport::direct(&self.state, server, &traveler, &host).await?;
+        if sender
+            .as_player()
+            .is_none_or(|p| player_id(&p) != player_id(&traveler))
+        {
+            feedback(
+                sender,
+                format!("Teleported {} to {}.", traveler.get_name(), host.get_name()),
+            );
+        }
+        Ok(())
     }
 
     fn request(
@@ -1314,16 +1449,21 @@ impl Handler {
         id: &str,
         target: &Player,
         message: &str,
+        typed_name: Option<&str>,
     ) -> Result<(), String> {
         let target_id = player_id(target);
         if target_id == id || message.trim().is_empty() {
             return Err("A private message needs another player and a message.".into());
         }
-        let (spies, away, action_bar, sound) = {
+        let offline = || {
+            typed_name.map_or_else(
+                || "That player is no longer online.".to_owned(),
+                |name| format!("Player '{name}' is not online."),
+            )
+        };
+        let (spies, away, action_bar, sound, hidden) = {
             let mut state = self.state.lock().unwrap();
-            if state.vanished.contains_key(&target_id) {
-                return Err("That player is not online.".into());
-            }
+            let hidden = state.vanished.contains_key(&target_id);
             let ignored = &state.saved.ignored;
             if ignored
                 .get(&target_id)
@@ -1332,15 +1472,26 @@ impl Handler {
                     .get(id)
                     .is_some_and(|list| list.contains(&target_id))
             {
-                return Err("You cannot send a private message to that player.".into());
+                return Err(if hidden {
+                    offline()
+                } else {
+                    "You cannot send a private message to that player.".into()
+                });
             }
-            state.replies.insert(id.into(), target_id.clone());
+            if !hidden {
+                state.replies.insert(id.into(), target_id.clone());
+            }
             state.replies.insert(target_id.clone(), id.into());
             (
-                state.spies.clone(),
+                if hidden {
+                    Default::default()
+                } else {
+                    state.spies.clone()
+                },
                 state.activity.get(&target_id).is_some_and(|a| a.away),
                 state.config.messages.private_message_action_bar,
                 state.config.messages.private_message_sound,
+                hidden,
             )
         };
         for spy in spies {
@@ -1371,15 +1522,19 @@ impl Handler {
             false,
         );
         if action_bar {
-            target.send_system_message(
+            crate::vanish::notification(
+                &self.state,
+                target,
                 Accent::Message
                     .text(&format!("[{sender_name}] "))
                     .add_child(crate::notice(message)),
-                true,
             );
         }
         if sound {
             target.play_sound(Sound::ItemBookPageTurn, SoundCategory::Players, 0.3, 1.0);
+        }
+        if hidden {
+            return Err(offline());
         }
         player.send_system_message(
             Accent::Message
@@ -1441,19 +1596,59 @@ pub(crate) fn feedback(sender: &CommandSender, message: impl AsRef<str>) {
     sender.send_system_message(crate::notice(message.as_ref()));
 }
 
-pub(crate) fn online(server: &Server, name: &str) -> Result<Player, String> {
+// Staff commands can still address a vanished player by exact name.
+pub(crate) fn online(shared: &Shared, server: &Server, name: &str) -> Result<Player, String> {
+    match server.get_player_by_name(name) {
+        Some(player) => Ok(player),
+        None => visible(shared, server, name),
+    }
+}
+
+fn matching_players(
+    shared: &Shared,
+    server: &Server,
+    token: &str,
+) -> impl Iterator<Item = (Player, String)> {
+    let hidden = shared.lock().unwrap().vanished.clone();
+    let token = token.to_ascii_lowercase();
     server
-        .get_player_by_name(name)
-        .ok_or_else(|| format!("Player '{name}' is not online."))
+        .get_all_players()
+        .into_iter()
+        .filter_map(move |player| {
+            if hidden.contains_key(&player_id(&player)) {
+                return None;
+            }
+            let name = player.get_name();
+            name.to_ascii_lowercase()
+                .contains(&token)
+                .then_some((player, name))
+        })
+}
+
+pub(crate) fn visible_match(
+    shared: &Shared,
+    server: &Server,
+    name: &str,
+) -> Result<Option<Player>, String> {
+    let mut found = None;
+    let mut ambiguous = false;
+    for (player, candidate) in matching_players(shared, server, name) {
+        if candidate.eq_ignore_ascii_case(name) {
+            return Ok(Some(player));
+        }
+        ambiguous = found.is_some();
+        found = Some(player);
+    }
+    if ambiguous {
+        return Err(format!(
+            "Multiple players match '{name}'. Type more of the name or use Tab."
+        ));
+    }
+    Ok(found)
 }
 
 pub(crate) fn visible(shared: &Shared, server: &Server, name: &str) -> Result<Player, String> {
-    let player = online(server, name)?;
-    let id = player_id(&player);
-    if shared.lock().unwrap().vanished.contains_key(&id) {
-        return Err(format!("Player '{name}' is not online."));
-    }
-    Ok(player)
+    visible_match(shared, server, name)?.ok_or_else(|| format!("Player '{name}' is not online."))
 }
 
 fn gamemode(input: &str) -> Result<(GameMode, &'static str), String> {
