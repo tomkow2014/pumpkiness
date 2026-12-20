@@ -10,6 +10,9 @@ Aliases use the same permission as the main command.
 | Command | What it does | Permission | Default |
 | --- | --- | --- | --- |
 | `/ls`, `/list` | List visible players alphabetically with an online count and AFK markers. Click a name to start a private message. | `pumpkiness:command.ls` | All |
+| `/pess`, `/pess help [category] [page]` | Browse the same commands as `/ehelp`. | `pumpkiness:command.pess` and `pumpkiness:command.ehelp` | All |
+| `/timezone [HH:MM or UTC offset]` | Set the time zone for bans and last seen from your clock or an offset such as UTC+4. Optionally click a matching city to follow its clock changes. | `pumpkiness:command.timezone` | OP |
+| `/pess reload` | Reload PumpkinEss settings, colors and the active locale without restarting. | `pumpkiness:command.pess` and `pumpkiness:command.reload` | OP |
 | `/ehelp [category] [page]` | Browse permitted PumpkinEss commands. Click a category or try `/ehelp travel`. Click a command to fill the chat input. | `pumpkiness:command.ehelp` | All |
 
 Player `/list` commands use PumpkinEss. From the console, use `/ls` for the plugin list.
@@ -68,10 +71,12 @@ You can also accept or decline in chat. If several requests are pending, specify
 | Command | What it does | Permission | Default |
 | --- | --- | --- | --- |
 | `/emsg <player> <message>` | Send a private message. | `pumpkiness:command.emsg` | All |
-| `/reply <message>` | Reply to your last conversation. | `pumpkiness:command.reply` | All |
+| `/reply <message>` | Reply to the last sender. Enable `messages.reply_to_outgoing` to include outgoing messages. | `pumpkiness:command.reply` | All |
 | `/ignore <player>` | Block or unblock private messages. | `pumpkiness:command.ignore` | All |
 | `/afk` | Toggle your away status. | `pumpkiness:command.afk` | All |
-| `/seen <player>` | Check when someone was last online. | `pumpkiness:command.seen` | All |
+| `/playtime [player]` | Show cumulative time online and the current session. Defaults to yourself. | `pumpkiness:command.playtime` | All |
+| `/seen <player>` | Show session length or time since logout, with the local logout time when configured. | `pumpkiness:command.seen` | All |
+| `/gc` | Show TPS, average and recent tick times, player count, loaded chunks and entities per dimension, and host RAM availability. | `pumpkiness:command.gc` | OP |
 | `/ping [player]` | Check latency in milliseconds. | `pumpkiness:command.ping` | All |
 | `/rules` | Read the server rules. | `pumpkiness:command.rules` | All |
 | `/motd` | Show the message of the day. | `pumpkiness:command.motd` | All |
@@ -102,18 +107,40 @@ names and Tab completion exclude vanished players, and `/ignore` still applies.
 
 | Command | What it does | Permission | Default |
 | --- | --- | --- | --- |
-| `/whois <player>` | View player details and location. | `pumpkiness:command.whois` | OP |
+| `/mute <player> [reason]` | Mute a player until explicitly unmuted. | `pumpkiness:command.mute` | OP 3 |
+| `/tempmute <player> <duration> [reason]` | Mute for a duration such as `30m` or `1h30m`. | `pumpkiness:command.tempmute` | OP 3 |
+| `/unmute <player>` | Restore chat access. | `pumpkiness:command.unmute` | OP 3 |
+| `/kick <player> [reason]` | Disconnect an online player. | `pumpkiness:command.kick` | OP 3 |
+| `/ban <player> [reason]` | Permanently ban a player by UUID. | `pumpkiness:command.ban` | OP 3 |
+| `/tempban <player> <duration> [reason]` | Ban a player until the duration expires. | `pumpkiness:command.tempban` | OP 3 |
+| `/banip <ip\|player> [reason]` | Ban an address and disconnect all players using it. | `pumpkiness:command.banip` | OP 3 |
+| `/tempbanip <ip\|player> <duration> [reason]` | Temporarily ban an address. | `pumpkiness:command.tempbanip` | OP 3 |
+| `/unban <player>` | Remove a player ban by name or UUID. | `pumpkiness:command.unban` | OP 3 |
+| `/unbanip <ip\|player>` | Remove the IP ban linked to an offline player or an IPv4 or IPv6 address. | `pumpkiness:command.unbanip` | OP 3 |
+| `/whois <player>` | View active mutes and bans, last seen, playtime and live or last recorded player details. | `pumpkiness:command.whois` | OP |
 | `/near [radius]` | List nearby players, closest first. | `pumpkiness:command.near` | OP |
 | `/invsee <player>` | View a player's inventory. | `pumpkiness:command.invsee` | OP |
 | `/invsee` editing | Move items in another player's inventory. Also requires viewing access. | `pumpkiness:command.invsee.edit` | OP |
 | `/vanish [player] [on\|off]` | Hide a player for this session. | `pumpkiness:command.vanish` | OP |
+| `/join` | Announce your arrival in your current world. | `pumpkiness:command.join` | OP |
+| `/leave` | Announce your departure in your current world. | `pumpkiness:command.leave` | OP |
 | `/vchat [on\|off]` | Allow public chat while vanished. Off by default. Commands and private messages still work. | `pumpkiness:command.vanish` | OP |
 | `/vinteract [on\|off]` | Allow breaking, placing, using blocks and items, and interacting with or attacking entities. Off by default. | `pumpkiness:command.vanish` | OP |
 | `/vchest [on\|off]` | Inspect chests without opening them. On by default. | `pumpkiness:command.vanish` | OP |
 | `/socialspy [on\|off]` | Monitor PumpkinEss private messages. | `pumpkiness:command.socialspy` | OP |
 
-With `vanish.join_vanished: true`, players with `pumpkiness:command.vanish`
+**OP 3** means operator level 3 or higher. Use exact names or UUIDs for
+moderation. Player bans also work for offline players with a logout record.
+To ban an IP, use an address or an online player. To lift it, use the address or the exact name or UUID of a player disconnected by the ban. Example commands include
+`/tempban Alex 1h30m Repeated spam` and `/tempbanip 192.0.2.1 7d`.
+See [ban screens and durations](README.md#kicks-and-bans).
+
+With `vanish.join_vanished = true`, players with `pumpkiness:command.vanish`
 join hidden. Joining or leaving while vanished skips the public announcement.
+Use `/leave` after vanishing and `/join` when returning. Both work while hidden
+and leave your visibility and session unchanged. They use regular announcements
+or Pumpkin's default wording when custom announcements are off. A blank custom
+template suppresses the corresponding command. Neither sends a first-join welcome.
 
 Omit `on` or `off` to toggle a setting. These settings apply to your current
 vanish session. The action bar shows your settings, temporarily giving way to
@@ -166,6 +193,7 @@ Pumpkin also checks the underlying `/gamemode`, `/time` or `/weather` permission
 | `/emsg` | `/pm`, `/epm`, `/m`, `/whisper` |
 | `/reply` | `/r` |
 | `/seen` | `/lastseen`, `/eseen` |
+| `/gc` | `/mem`, `/tps` (players only for `/tps`, console keeps Pumpkin’s built-in command) |
 | `/ping` | `/latency` |
 | `/hat` | `/head`, `/ehat` |
 | `/heal` | `/eheal` |
@@ -175,6 +203,8 @@ Pumpkin also checks the underlying `/gamemode`, `/time` or `/weather` permission
 | `/enderchest` | `/ec`, `/echest` |
 | `/item` | `/eitem`, `/i`, `/ei` |
 | `/mob` | `/spawnmob` |
+| `/kick` | `/ekick` |
+| `/ban` | `/eban` |
 | `/whois` | `/ewhois`, `/playerinfo` |
 | `/near` | `/nearby` |
 | `/invsee` | `/oi` |

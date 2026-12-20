@@ -1,10 +1,8 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use pumpkin_plugin_api::{
     Enchantment, ItemStack, Player, Server, command::CommandSender, common::GameMode,
 };
 
-use crate::{Accent, Shared, commands::online, notice, player_id, state::LastSeen, teleport};
+use crate::{Shared, commands::online, notice, player_id, teleport};
 
 #[derive(Clone, Copy)]
 pub enum Extra {
@@ -15,34 +13,19 @@ pub enum Extra {
     Mob,
     God,
     Vanish,
+    Join,
+    Leave,
     VChat,
     VInteract,
     VChest,
     SocialSpy,
     Seen,
+    Playtime,
     Whois,
     Hat,
     Item,
     EnderChest,
     Near,
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-pub fn record_logout(shared: &Shared, id: String, name: String) {
-    let logout = now();
-    let result = shared.lock().unwrap().update(|saved| {
-        saved.last_seen.insert(id, LastSeen { name, logout });
-        Ok(())
-    });
-    if let Err(error) = result {
-        pumpkin_plugin_api::logging::log(pumpkin_plugin_api::logging::LogLevel::Error, &error);
-    }
 }
 
 pub fn hide_on_join(shared: &Shared, server: &Server, viewer: &Player) {
@@ -211,10 +194,13 @@ fn toggle(input: &str) -> Option<bool> {
     }
 }
 
-fn status(enabled: bool) -> &'static str {
-    if enabled { "enabled" } else { "disabled" }
+pub(crate) fn status(enabled: bool) -> String {
+    if enabled {
+        tr!("general.enabled")
+    } else {
+        tr!("general.disabled")
+    }
 }
-
 impl Extra {
     pub async fn run(
         self,
@@ -227,66 +213,38 @@ impl Extra {
             Self::God | Self::Vanish => {
                 return self.toggle_player(shared, sender, server, arg).await;
             }
-            Self::Seen => return seen(shared, sender, server, arg.unwrap()),
-            Self::Whois => {
-                let target = online(shared, server, arg.unwrap())?;
-                let (x, y, z) = target.get_position();
-                let id = player_id(&target);
-                let hidden = shared.lock().unwrap().vanished.contains_key(&id);
-                let mode = match target.get_gamemode() {
-                    GameMode::Survival => "Survival",
-                    GameMode::Creative => "Creative",
-                    GameMode::Adventure => "Adventure",
-                    GameMode::Spectator => "Spectator",
-                };
-                let info = Accent::Utility;
-                sender.send_system_message(
-                    info.labeled("Player: ", &target.get_name())
-                        .add_child(info.labeled("\nUUID: ", &id))
-                        .add_child(info.labeled(
-                            "\nLocation: ",
-                            &format!(
-                                "{} ({:.0}, {:.0}, {:.0})",
-                                target.get_world().get_dimension(),
-                                x.floor(),
-                                y.floor(),
-                                z.floor()
-                            ),
-                        ))
-                        .add_child(info.labeled("\nMode: ", mode))
-                        .add_child(info.labeled(
-                            "   Health: ",
-                            &format!("{:.1}/{}", target.get_health(), target.get_max_health()),
-                        ))
-                        .add_child(
-                            info.labeled("   Food: ", &format!("{}/20", target.get_food_level())),
-                        )
-                        .add_child(info.labeled("\nPing: ", &format!("{} ms", target.get_ping())))
-                        .add_child(info.labeled("   Vanish: ", status(hidden))),
-                );
-                return Ok(());
+            Self::Seen | Self::Whois | Self::Playtime => {
+                return crate::history::report(self, shared, sender, server, arg);
             }
             _ => {}
         }
         let player = sender
             .as_player()
-            .ok_or("This command requires an in-game player.")?;
+            .ok_or_else(|| tr!("general.players_only"))?;
         match self {
+            Self::Join | Self::Leave => {
+                crate::chat::broadcast_presence(shared, &player, matches!(self, Self::Join))?;
+            }
             Self::VChat | Self::VInteract | Self::VChest => {
                 let requested = arg
-                    .map(|value| toggle(value).ok_or("Specify on or off."))
+                    .map(|value| toggle(value).ok_or_else(|| tr!("extras.toggle")))
                     .transpose()?;
                 let id = player_id(&player);
                 let mut state = shared.lock().unwrap();
                 let session = state
                     .vanished
                     .get_mut(&id)
-                    .ok_or("Enable vanish first with /v on.")?;
+                    .ok_or_else(|| tr!("vanish.required"))?;
                 let settings = &mut session.settings;
                 let (label, value) = match self {
-                    Self::VChat => ("Public chat", &mut settings.chat),
-                    Self::VInteract => ("World interactions", &mut settings.interactions),
-                    Self::VChest => ("Silent chest inspection", &mut settings.silent_chests),
+                    Self::VChat => (tr!("extras.public_chat"), &mut settings.chat),
+                    Self::VInteract => {
+                        (tr!("extras.world_interactions"), &mut settings.interactions)
+                    }
+                    Self::VChest => (
+                        tr!("extras.silent_chest_inspection"),
+                        &mut settings.silent_chests,
+                    ),
                     _ => unreachable!(),
                 };
                 *value = requested.unwrap_or(!*value);
@@ -294,16 +252,18 @@ impl Extra {
                 let session = *session;
                 drop(state);
                 crate::vanish::show_status(&player, session);
-                sender.send_system_message(
-                    Accent::Utility.sentence(&format!("{label} while vanished: "), status(enabled)),
-                );
+                sender.send_system_message(msg!(
+                    "extras.vanish_toggle",
+                    label = label,
+                    status = status(enabled)
+                ));
             }
             Self::SocialSpy => {
                 let id = player_id(&player);
                 let mut state = shared.lock().unwrap();
                 let enabled = match arg {
                     None => !state.spies.contains(&id),
-                    Some(value) => toggle(value).ok_or("Use /socialspy [on|off].")?,
+                    Some(value) => toggle(value).ok_or_else(|| tr!("extras.spy_usage"))?,
                 };
                 if enabled {
                     state.spies.insert(id);
@@ -311,20 +271,20 @@ impl Extra {
                     state.spies.remove(&id);
                 }
                 drop(state);
-                sender
-                    .send_system_message(Accent::Message.sentence("Social spy ", status(enabled)));
+                sender.send_system_message(msg!("extras.spy", status = status(enabled)));
             }
             Self::Hat => hat(&player, arg).await?,
             Self::Item => {
                 if !player.has_permission("minecraft:command.give".into()).await {
-                    return Err("You don't have permission to give items.".into());
+                    return Err(tr!("extras.item_denied"));
                 }
                 let (item, count) = item_request(arg.unwrap())?;
                 give_item(&player, &item, count).await?;
-                sender.send_system_message(
-                    Accent::Utility
-                        .sentence("Received ", &format!("{count} {}", item.replace('_', " "))),
-                );
+                sender.send_system_message(msg!(
+                    "extras.received",
+                    count = count,
+                    item = item.replace('_', " ")
+                ));
             }
             Self::EnderChest => player.open_ender_chest().await,
             Self::Afk => crate::tools::toggle_afk(shared, server, &player),
@@ -341,7 +301,7 @@ impl Extra {
                     .parse::<u16>()
                     .ok()
                     .filter(|r| (1..=1000).contains(r))
-                    .ok_or("Choose a radius between 1 and 1000 blocks.")?;
+                    .ok_or_else(|| tr!("extras.invalid_radius"))?;
                 let hidden = shared.lock().unwrap().vanished.clone();
                 let (x, y, z) = player.get_position();
                 let world = player.get_world();
@@ -369,13 +329,14 @@ impl Extra {
                     .into_iter()
                     .map(|(d, n)| format!("{n} ({d}m)"))
                     .collect::<Vec<_>>();
-                sender.send_system_message(Accent::Utility.labeled(
-                    &format!("Within {radius} blocks: "),
-                    &if entries.is_empty() {
-                        "none".into()
+                sender.send_system_message(msg!(
+                    "extras.near",
+                    radius = radius,
+                    players = if entries.is_empty() {
+                        tr!("general.none")
                     } else {
                         entries.join(", ")
-                    },
+                    }
                 ));
             }
             _ => unreachable!(),
@@ -396,42 +357,44 @@ impl Extra {
             [value] if toggle(value).is_some() => (None, toggle(value)),
             [name] => (Some(*name), None),
             [name, value] if toggle(value).is_some() => (Some(*name), toggle(value)),
-            _ => return Err("Specify one player and optionally on or off.".into()),
+            _ => return Err(tr!("extras.toggle_usage")),
         };
         let target = match name {
             Some(name) => online(shared, server, name)?,
             None => sender
                 .as_player()
-                .ok_or("Specify a player from the console.")?,
+                .ok_or_else(|| tr!("general.console_target"))?,
         };
         let id = player_id(&target);
         let (label, enabled) = if matches!(self, Self::God) {
             if shared.lock().unwrap().vanished.contains_key(&id) {
-                return Err("God mode is active while vanished.".into());
+                return Err(tr!("extras.god_vanished"));
             }
             if matches!(
                 target.get_gamemode(),
                 GameMode::Creative | GameMode::Spectator
             ) {
-                return Err("Your game mode already protects you from damage.".into());
+                return Err(tr!("extras.god_protected"));
             }
             let enabled = requested.unwrap_or(!target.get_abilities().invulnerable);
             target.set_invulnerable(enabled);
-            ("God mode", enabled)
+            (tr!("extras.god_mode"), enabled)
         } else {
             (
-                "Vanish",
+                tr!("extras.vanish"),
                 set_vanish(shared, server, &target, requested).await,
             )
         };
         target.send_system_message(
-            Accent::Utility.sentence(&format!("{label} "), status(enabled)),
+            msg!("extras.setting", label = label, status = status(enabled)),
             false,
         );
         if sender.as_player().is_none_or(|p| player_id(&p) != id) {
-            sender.send_system_message(Accent::Utility.sentence(
-                &format!("{label} {} for ", status(enabled)),
-                &target.get_name(),
+            sender.send_system_message(msg!(
+                "extras.setting_other",
+                label = label,
+                status = status(enabled),
+                player = target.get_name()
             ));
         }
         Ok(())
@@ -475,55 +438,6 @@ pub async fn set_vanish(
     enabled
 }
 
-fn seen(
-    shared: &Shared,
-    sender: &CommandSender,
-    server: &Server,
-    name: &str,
-) -> Result<(), String> {
-    let last = shared
-        .lock()
-        .unwrap()
-        .saved
-        .last_seen
-        .values()
-        .filter(|entry| entry.name.eq_ignore_ascii_case(name))
-        .max_by_key(|entry| entry.logout)
-        .cloned();
-    // An exact logout record takes priority over partial online matches.
-    let player = if last.is_some() {
-        server.get_player_by_name(name).filter(|player| {
-            !shared
-                .lock()
-                .unwrap()
-                .vanished
-                .contains_key(&player_id(player))
-        })
-    } else {
-        crate::commands::visible_match(shared, server, name)?
-    };
-    if let Some(player) = player {
-        sender.send_system_message(
-            Accent::Utility.sentence(&format!("{} is ", player.get_name()), "online"),
-        );
-        return Ok(());
-    }
-    let last = last.ok_or("No logout recorded for that player yet.")?;
-    let elapsed = now().saturating_sub(last.logout);
-    let ago = match elapsed {
-        0..60 => format!("{elapsed}s"),
-        60..3600 => format!("{}m", elapsed / 60),
-        3600..86400 => format!("{}h {}m", elapsed / 3600, elapsed / 60 % 60),
-        _ => format!("{}d {}h", elapsed / 86400, elapsed / 3600 % 24),
-    };
-    sender.send_system_message(
-        Accent::Utility
-            .labeled(&format!("{} was last seen ", last.name), &ago)
-            .add_child(notice(" ago.")),
-    );
-    Ok(())
-}
-
 async fn give_item(player: &Player, item: &str, count: u16) -> Result<(), String> {
     let stack = ItemStack::new(item, 1);
     if stack
@@ -533,7 +447,7 @@ async fn give_item(player: &Player, item: &str, count: u16) -> Result<(), String
         != item
         || item == "air"
     {
-        return Err(format!("Unknown item '{item}'."));
+        return Err(tr!("extras.unknown_item", item = item));
     }
     let max = u16::from(stack.get_max_count().await).max(1);
     let inventory = player.get_inventory().as_inventory();
@@ -545,7 +459,7 @@ async fn give_item(player: &Player, item: &str, count: u16) -> Result<(), String
         .filter_map(|(slot, stack)| stack.is_none().then_some(slot as u32))
         .collect::<Vec<_>>();
     if empty.len() < usize::from(count.div_ceil(max)) {
-        return Err("Not enough empty inventory slots for those items.".into());
+        return Err(tr!("extras.inventory_full"));
     }
     let mut remaining = count;
     for slot in empty {
@@ -571,7 +485,7 @@ fn item_request(input: &str) -> Result<(String, u16), String> {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
     {
-        return Err("Use an item name like stone or minecraft:oak_log.".into());
+        return Err(tr!("extras.invalid_item"));
     }
     let count = words
         .next()
@@ -579,7 +493,7 @@ fn item_request(input: &str) -> Result<(String, u16), String> {
         .parse::<u16>()
         .ok()
         .filter(|n| (1..=2304).contains(n) && words.next().is_none())
-        .ok_or("Use /item <item> [amount] with an amount from 1 to 2304.")?;
+        .ok_or_else(|| tr!("extras.item_usage"))?;
     Ok((item.into(), count))
 }
 
@@ -604,7 +518,7 @@ fn item_shortcut_accepts_only_a_name_and_bounded_amount() {
 
 async fn hat(player: &Player, arg: Option<&str>) -> Result<(), String> {
     if arg.is_some_and(|a| a != "remove") {
-        return Err("Use /hat or /hat remove.".into());
+        return Err(tr!("extras.hat_usage"));
     }
     let equipment = player.get_inventory();
     let inventory = equipment.as_inventory();
@@ -617,27 +531,27 @@ async fn hat(player: &Player, arg: Option<&str>) -> Result<(), String> {
             .iter()
             .any(|e| matches!(e.enchantment, Enchantment::BindingCurse))
     {
-        return Err("Your helmet has Curse of Binding.".into());
+        return Err(tr!("extras.hat_bound"));
     }
     let held = inventory.get_item(slot);
     if arg.is_some() {
         if held.is_some() {
-            return Err("Select an empty hotbar slot first.".into());
+            return Err(tr!("extras.hat_slot"));
         }
         if helmet.is_none() {
-            return Err("You aren't wearing a hat.".into());
+            return Err(tr!("extras.hat_missing"));
         }
         equipment.set_helmet(None).await;
         inventory.set_item(slot, helmet).await;
-        crate::tell(player, "Hat removed.");
+        crate::tell(player, tr!("extras.hat_removed"));
     } else {
-        let item = held.ok_or("Hold an item to wear it as a hat.")?;
+        let item = held.ok_or_else(|| tr!("extras.hat_empty"))?;
         if item.get_count().await != 1 {
-            return Err("Hold a single item to wear it as a hat.".into());
+            return Err(tr!("extras.hat_stack"));
         }
         equipment.set_helmet(Some(item)).await;
         inventory.set_item(slot, helmet).await;
-        crate::tell(player, "Hat equipped.");
+        crate::tell(player, tr!("extras.hat_equipped"));
     }
     Ok(())
 }

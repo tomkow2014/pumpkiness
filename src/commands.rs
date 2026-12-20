@@ -19,6 +19,7 @@ use crate::{
     economy::Economy,
     extras::{Extra, Extra::*},
     location::Location,
+    moderation::Kind,
     player_id,
     state::Request,
     teleport::{self, Destination, online as online_id},
@@ -28,6 +29,8 @@ use crate::{
 #[derive(Clone, Copy)]
 enum Action {
     Help,
+    Pess,
+    Timezone,
     List,
     SetHome,
     Home,
@@ -47,6 +50,7 @@ enum Action {
     TpaAll,
     Top,
     Utility(Extra),
+    Moderate(Kind),
     Accept,
     Deny,
     Cancel,
@@ -62,6 +66,7 @@ enum Action {
     Feed,
     Fly,
     Ping,
+    Gc,
     Native(&'static str),
 }
 
@@ -98,6 +103,22 @@ type Definition = (
     bool,
 );
 
+pub(crate) fn descriptions() -> std::collections::BTreeMap<String, String> {
+    definitions()
+        .iter()
+        .map(|(_, name, description, ..)| (name.to_string(), description.to_string()))
+        .collect()
+}
+
+pub(crate) fn syntax() -> std::collections::BTreeMap<String, String> {
+    definitions()
+        .iter()
+        .map(|&(action, name, _, args, optional, _)| {
+            (name.into(), directory::usage(action, name, args, optional))
+        })
+        .collect()
+}
+
 fn definitions() -> &'static [Definition] {
     &[
         (
@@ -107,6 +128,22 @@ fn definitions() -> &'static [Definition] {
             &["category", "page"],
             true,
             false,
+        ),
+        (
+            Pess,
+            "pess",
+            "PumpkinEss help and configuration",
+            &["subcommand", "category", "page"],
+            true,
+            false,
+        ),
+        (
+            Timezone,
+            "timezone",
+            "Set the server time zone from your local clock",
+            &["time"],
+            true,
+            true,
         ),
         (List, "ls", "List online players", &[], false, false),
         (Gm, "gm", "Change game mode", &["mode"], false, true),
@@ -193,6 +230,22 @@ fn definitions() -> &'static [Definition] {
             true,
         ),
         (
+            Utility(Join),
+            "join",
+            "Broadcast your join message",
+            &[],
+            false,
+            true,
+        ),
+        (
+            Utility(Leave),
+            "leave",
+            "Broadcast your leave message",
+            &[],
+            false,
+            true,
+        ),
+        (
             Utility(VChat),
             "vchat",
             "Toggle public chat while vanished",
@@ -225,17 +278,105 @@ fn definitions() -> &'static [Definition] {
             true,
         ),
         (
+            Utility(Playtime),
+            "playtime",
+            "Show total and current session playtime",
+            &["player"],
+            true,
+            false,
+        ),
+        (
             Utility(Seen),
             "seen",
-            "Show when a player last logged out",
+            "Show current session length or last logout",
             &["player"],
             false,
             false,
         ),
         (
+            Moderate(Kind::Mute),
+            "mute",
+            "Mute a player until unmuted",
+            &["player", "reason"],
+            true,
+            true,
+        ),
+        (
+            Moderate(Kind::TempMute),
+            "tempmute",
+            "Mute a player for a duration",
+            &["player", "duration", "reason"],
+            true,
+            true,
+        ),
+        (
+            Moderate(Kind::Unmute),
+            "unmute",
+            "Remove a player mute",
+            &["muted_player"],
+            false,
+            true,
+        ),
+        (
+            Moderate(Kind::Kick),
+            "kick",
+            "Disconnect an online player",
+            &["target"],
+            false,
+            true,
+        ),
+        (
+            Moderate(Kind::Ban),
+            "ban",
+            "Ban an online or known offline player",
+            &["target"],
+            false,
+            true,
+        ),
+        (
+            Moderate(Kind::TempBan),
+            "tempban",
+            "Temporarily ban a player",
+            &["player", "duration", "reason"],
+            true,
+            true,
+        ),
+        (
+            Moderate(Kind::BanIp),
+            "banip",
+            "Ban an IP address or an online player’s address",
+            &["target"],
+            false,
+            true,
+        ),
+        (
+            Moderate(Kind::TempBanIp),
+            "tempbanip",
+            "Temporarily ban an IP address",
+            &["target"],
+            false,
+            true,
+        ),
+        (
+            Moderate(Kind::Unban),
+            "unban",
+            "Remove a player ban",
+            &["target"],
+            false,
+            true,
+        ),
+        (
+            Moderate(Kind::UnbanIp),
+            "unbanip",
+            "Remove an IP ban",
+            &["target"],
+            false,
+            true,
+        ),
+        (
             Utility(Whois),
             "whois",
-            "Inspect an online player",
+            "Inspect an online or offline player",
             &["player"],
             false,
             true,
@@ -353,6 +494,14 @@ fn definitions() -> &'static [Definition] {
             &["player"],
             true,
             false,
+        ),
+        (
+            Gc,
+            "gc",
+            "Show server tick performance and host RAM usage",
+            &[],
+            false,
+            true,
         ),
         (Homes, "homes", "List your homes", &[], false, false),
         (
@@ -529,7 +678,16 @@ fn definitions() -> &'static [Definition] {
     ]
 }
 
+const RELOAD: &str = "pumpkiness:command.reload";
+const HELP: &str = "pumpkiness:command.ehelp";
+
 pub async fn register(context: &Context, state: &Shared) -> Result<(), String> {
+    context.register_permission(&Permission {
+        node: RELOAD.into(),
+        description: "Reload the PumpkinEss configuration".into(),
+        default: PermissionDefault::Op(PermissionLevel::Two),
+        children: vec![],
+    })?;
     context.register_permission(&Permission {
         node: crate::inspect::EDIT.into(),
         description: "Edit other players' inventories through invsee".into(),
@@ -543,7 +701,9 @@ pub async fn register(context: &Context, state: &Shared) -> Result<(), String> {
             context.register_permission(&Permission {
                 node: permission.clone(),
                 description: description.into(),
-                default: if admin {
+                default: if matches!(action, Moderate(_)) {
+                    PermissionDefault::Op(PermissionLevel::Three)
+                } else if admin {
                     PermissionDefault::Op(PermissionLevel::Two)
                 } else {
                     PermissionDefault::Allow
@@ -560,6 +720,7 @@ pub async fn register(context: &Context, state: &Shared) -> Result<(), String> {
             Heal => &["eheal"],
             Feed => &["eat", "efeed"],
             Fly => &["flight"],
+            Gc => &["mem"],
             Ping => &["latency"],
             Mode("spectator") => &["gm3", "spec"],
             Mode("creative") => &["gm1"],
@@ -596,7 +757,15 @@ pub async fn register(context: &Context, state: &Shared) -> Result<(), String> {
             _ => &[],
         };
         // Pumpkin owns /tp. Player name forms are routed here by BuiltinAliases.
-        let mut names = vec![if matches!(action, Tp) { "etp" } else { name }.into()];
+        let mut names = vec![
+            match action {
+                Tp => "etp",
+                Moderate(Kind::Kick) => "ekick",
+                Moderate(Kind::Ban) => "eban",
+                _ => name,
+            }
+            .into(),
+        ];
         names.extend(aliases.iter().map(|&alias| alias.to_owned()));
         let mut command = Command::new(&names, description);
         let handler = |count| Handler {
@@ -607,17 +776,34 @@ pub async fn register(context: &Context, state: &Shared) -> Result<(), String> {
             optional,
             state: state.clone(),
         };
-        command = command.execute(handler(0));
+        // Incomplete executable nodes make Minecraft display required arguments as optional.
+        let required = match action {
+            Moderate(Kind::TempBan | Kind::TempMute) => 2,
+            Moderate(Kind::Mute) => 1,
+            _ => 0,
+        };
+        if required == 0 {
+            command = command.execute(handler(0));
+        }
         let mut child = None;
         for (i, &argument) in arguments.iter().enumerate().rev() {
-            let kind = if matches!(argument, "message" | "mode" | "options" | "item" | "mob") {
+            let kind = if matches!(
+                argument,
+                "time" | "target" | "reason" | "message" | "mode" | "options" | "item" | "mob"
+            ) {
                 StringType::Greedy
             } else {
                 StringType::SingleWord
             };
             let parser = ArgumentType::String(kind);
-            let node = CommandNode::argument(argument, &parser).execute(handler(i + 1));
-            let node = if matches!(argument, "message" | "amount" | "radius" | "page") {
+            let mut node = CommandNode::argument(argument, &parser);
+            if i + 1 >= required {
+                node = node.execute(handler(i + 1));
+            }
+            let node = if matches!(
+                argument,
+                "time" | "reason" | "message" | "amount" | "radius" | "page"
+            ) {
                 node
             } else {
                 node.suggest(handler(i + 1))
@@ -690,6 +876,44 @@ impl CommandSuggestionHandler for Handler {
             }
         };
         match argument {
+            // IP targets stay greedy because Brigadier words exclude IPv6 colons.
+            "duration" | "target"
+                if argument == "duration"
+                    || matches!(self.action, Moderate(Kind::TempBanIp))
+                        && previous.split_whitespace().count() == 1 =>
+            {
+                ["5m", "15m", "30m", "1h", "6h", "12h", "1d", "7d", "30d"]
+                    .into_iter()
+                    .for_each(add);
+            }
+            "target" if !second => {
+                if matches!(self.action, Moderate(Kind::Unban)) {
+                    for entry in server.get_ban_manager().list_player_bans() {
+                        add(&entry.name);
+                    }
+                } else if matches!(self.action, Moderate(Kind::UnbanIp)) {
+                    for name in crate::moderation::linked_names(&self.state, &server) {
+                        add(&name);
+                    }
+                } else {
+                    for (_, name) in matching_players(&self.state, &server, token) {
+                        add(&name);
+                    }
+                }
+            }
+            "muted_player" => {
+                for name in crate::moderation::mute::names(&self.state) {
+                    add(&name);
+                }
+            }
+            "subcommand" => {
+                if sender.has_permission(HELP.into()).await {
+                    add("help");
+                }
+                if sender.has_permission(RELOAD.into()).await {
+                    add("reload");
+                }
+            }
             "category" => {
                 for category in directory::available(&sender, None).await.keys() {
                     add(category);
@@ -757,17 +981,20 @@ impl CommandHandler for Handler {
         if self.count < self.arguments.len() && !self.optional
             || matches!(self.action, Tp) && self.count == 0
         {
-            let usage = directory::usage(self.action, self.name, self.arguments, self.optional);
-            sender.send_system_message(self.action.accent().labeled("Usage: ", &usage));
+            let usage = tr!(&format!("syntax.{}", self.name));
+            sender.send_system_message(msg!("general.usage", usage = usage));
             return Ok(0);
         }
         let mut values = Vec::new();
         for key in &self.arguments[..self.count] {
             match args.get_value(key) {
-                Arg::Simple(value) | Arg::Msg(value) => values.push(value),
+                Arg::Simple(mut value) | Arg::Msg(mut value) => {
+                    value.retain(|c| c != '§');
+                    values.push(value);
+                }
                 Arg::Players(players) if players.len() == 1 => values.push(players[0].get_name()),
                 Arg::Players(_) => {
-                    sender.send_system_message(crate::failure("Specify one online player."));
+                    sender.send_system_message(crate::failure(&tr!("general.single_online")));
                     return Ok(0);
                 }
                 _ => return Err(CommandError::InvalidConsumption(Some((*key).into()))),
@@ -796,19 +1023,16 @@ impl Handler {
             Some(name) => online(&self.state, server, name)?,
             None => sender
                 .as_player()
-                .ok_or_else(|| format!("Use /{} <player> from the console.", self.name))?,
+                .ok_or_else(|| tr!("general.console_player", command = self.name))?,
         };
         let name = target.get_name();
-        let accent = self.action.accent();
+
         if matches!(self.action, Ping) {
-            sender.send_system_message(accent.labeled(
-                &format!("{name}'s ping: "),
-                &format!("{} ms", target.get_ping()),
-            ));
+            sender.send_system_message(msg!("tools.ping", player = name, ping = target.get_ping()));
             return Ok(());
         }
         if target.get_health() <= 0.0 {
-            return Err(format!("Wait for {name} to respawn first."));
+            return Err(tr!("general.respawn", name = name));
         }
         let (personal, confirmation) = match self.action {
             Heal | Feed => {
@@ -817,15 +1041,9 @@ impl Handler {
                 target.set_saturation(20.0);
                 if matches!(self.action, Heal) {
                     target.set_health(target.get_max_health());
-                    (
-                        accent.sentence("You have been ", "healed"),
-                        accent.sentence("Healed ", &name),
-                    )
+                    (msg!("tools.heal"), msg!("tools.heal_other", player = name))
                 } else {
-                    (
-                        accent.sentence("Your hunger has been ", "restored"),
-                        accent.sentence("Fed ", &name),
-                    )
+                    (msg!("tools.feed"), msg!("tools.feed_other", player = name))
                 }
             }
             Fly => {
@@ -836,23 +1054,23 @@ impl Handler {
                     .vanished
                     .contains_key(&player_id(&target))
                 {
-                    return Err("Flight is available while vanished.".into());
+                    return Err(tr!("tools.flight_vanished"));
                 }
                 if matches!(
                     target.get_gamemode(),
                     GameMode::Creative | GameMode::Spectator
                 ) {
-                    return Err("Flight is built into creative and spectator modes.".into());
+                    return Err(tr!("tools.flight_builtin"));
                 }
                 let enable = !target.get_abilities().allow_flying;
                 if !enable && target.is_flying() {
                     target.set_flying(false);
                 }
                 target.set_allow_flight(enable);
-                let status = if enable { "enabled" } else { "disabled" };
+                let status = crate::extras::status(enable);
                 (
-                    accent.sentence("Flight ", status),
-                    accent.sentence(&format!("Flight {status} for "), &name),
+                    msg!("tools.flight", status = status),
+                    msg!("tools.flight_other", status = status, player = name),
                 )
             }
             _ => unreachable!(),
@@ -875,8 +1093,40 @@ impl Handler {
     ) -> Result<(), String> {
         let accent = self.action.accent();
         match self.action {
+            Moderate(kind) => {
+                return kind.run(&self.state, sender, server, self.name, args).await;
+            }
+            Timezone => return crate::timezone::run(&self.state, sender, args.first().copied()),
             Help => return directory::help(sender, args).await,
+            Pess => match args {
+                [sub] if sub.eq_ignore_ascii_case("reload") => {
+                    if !sender.has_permission(RELOAD.into()).await {
+                        return Err(tr!("general.reload_denied"));
+                    }
+                    self.state
+                        .lock()
+                        .unwrap()
+                        .reload_config()
+                        .map_err(|error| tr!("general.reload_failed", error = error))?;
+                    feedback(sender, tr!("general.reloaded"));
+                    return Ok(());
+                }
+                _ if args
+                    .first()
+                    .is_none_or(|sub| sub.eq_ignore_ascii_case("help")) =>
+                {
+                    if !sender.has_permission(HELP.into()).await {
+                        return Err(tr!("general.help_denied"));
+                    }
+                    return directory::help(sender, args.get(1..).unwrap_or_default()).await;
+                }
+                _ => return Err(tr!("general.pess_usage")),
+            },
             Tp | TpHere | TpAll => return self.direct(sender, server, args).await,
+            Gc => {
+                directory::performance(sender, server);
+                return Ok(());
+            }
             List => {
                 directory::players(&self.state, sender, server);
                 return Ok(());
@@ -888,9 +1138,7 @@ impl Handler {
                     .as_player()
                     .is_none_or(|p| player_id(&p) != player_id(&host))
                 {
-                    sender.send_system_message(
-                        accent.sentence("Invited everyone to ", &host.get_name()),
-                    );
+                    sender.send_system_message(msg!("teleport.invited", player = host.get_name()));
                 }
                 return Ok(());
             }
@@ -910,7 +1158,7 @@ impl Handler {
                 .has_permission("minecraft:command.gamemode".into())
                 .await
             {
-                return Err("You don't have permission to change game modes.".into());
+                return Err(tr!("world.mode_denied"));
             }
             let (mode, name) = match self.action {
                 Mode(mode) => (mode, args.first().copied()),
@@ -919,7 +1167,7 @@ impl Handler {
                     let mode = words.next().unwrap_or_default();
                     let name = words.next();
                     if words.next().is_some() {
-                        return Err("Specify one player by Minecraft username.".into());
+                        return Err(tr!("general.single_player"));
                     }
                     (mode, name)
                 }
@@ -929,19 +1177,22 @@ impl Handler {
                 Some(name) => online(&self.state, server, name)?,
                 None => sender
                     .as_player()
-                    .ok_or("Specify a player from the console.")?,
+                    .ok_or_else(|| tr!("general.console_target"))?,
             };
             if target.get_gamemode() != mode && !target.set_gamemode(mode).await {
-                return Err("The game mode change was cancelled.".into());
+                return Err(tr!("world.mode_cancelled"));
             }
-            target.send_system_message(accent.sentence("Game mode: ", label), false);
+            target
+                .send_system_message(msg!("world.mode", mode = crate::locale::mode(label)), false);
             if sender
                 .as_player()
                 .is_none_or(|p| player_id(&p) != player_id(&target))
             {
-                sender.send_system_message(
-                    accent.sentence(&format!("{}'s game mode: ", target.get_name()), label),
-                );
+                sender.send_system_message(msg!(
+                    "world.mode_other",
+                    player = target.get_name(),
+                    mode = crate::locale::mode(label)
+                ));
             }
             return Ok(());
         }
@@ -954,7 +1205,7 @@ impl Handler {
                 "minecraft:command.weather"
             };
             if !sender.has_permission(permission.into()).await {
-                return Err("You don't have permission to do that.".into());
+                return Err(tr!("general.no_permission"));
             }
             let world = sender
                 .world()
@@ -964,7 +1215,7 @@ impl Handler {
                         .into_iter()
                         .find(|w| w.get_dimension().ends_with("overworld"))
                 })
-                .ok_or("World unavailable.")?;
+                .ok_or_else(|| tr!("world.unavailable"))?;
             if time {
                 world.set_time_of_day(if value == "day" { 1000 } else { 13000 });
             } else {
@@ -973,17 +1224,15 @@ impl Handler {
                 if world.is_raining() != (value != "clear")
                     || world.is_thundering() != (value == "thunder")
                 {
-                    return Err("The weather change was cancelled.".into());
+                    return Err(tr!("world.weather_cancelled"));
                 }
             }
-            sender.send_system_message(accent.sentence(
-                if time {
-                    "Time set to "
-                } else {
-                    "Weather set to "
-                },
-                value,
-            ));
+            let value = tr!(&format!("world.{value}"));
+            sender.send_system_message(if time {
+                msg!("world.time", value = value)
+            } else {
+                msg!("world.weather", value = value)
+            });
             return Ok(());
         }
         if matches!(self.action, Rules | Motd) {
@@ -1000,7 +1249,7 @@ impl Handler {
         }
         if matches!(self.action, Warp) && args.is_empty() {
             let names = list(self.state.lock().unwrap().saved.warps.keys());
-            sender.send_system_message(accent.labeled("Warps: ", &names));
+            sender.send_system_message(msg!("warps.list", names = names));
             return Ok(());
         }
         if matches!(self.action, DelWarp) {
@@ -1009,16 +1258,16 @@ impl Handler {
                 saved
                     .warps
                     .remove(&name)
-                    .ok_or_else(|| format!("No warp named '{name}'."))?;
+                    .ok_or_else(|| tr!("warps.not_found", name = name))?;
                 Ok(())
             })?;
-            sender.send_system_message(accent.sentence("Deleted warp ", &name));
+            sender.send_system_message(msg!("warps.deleted", name = name));
             return Ok(());
         }
 
         let player = sender
             .as_player()
-            .ok_or("This command requires an in-game player.")?;
+            .ok_or_else(|| tr!("general.players_only"))?;
         let id = player_id(&player);
         let first = args.first().copied();
         match self.action {
@@ -1030,25 +1279,29 @@ impl Handler {
                     .transpose()?;
                 let mut state = self.state.lock().unwrap();
                 let limit = state.config.teleports.home_limit;
-                let verb = state.update(|saved| {
+                let created = state.update(|saved| {
                     if let Some(location) = location {
                         let homes = saved.homes.entry(id).or_default();
                         save_home(homes, requested.as_deref(), location, limit)?;
-                        return Ok("Saved");
+                        return Ok(true);
                     }
                     let Some(homes) = saved.homes.get_mut(&id) else {
-                        return Err(format!("No home named '{name}'."));
+                        return Err(tr!("homes.not_found", name = name));
                     };
                     homes
                         .remove(name)
-                        .ok_or_else(|| format!("No home named '{name}'."))?;
+                        .ok_or_else(|| tr!("homes.not_found", name = name))?;
                     if homes.is_empty() {
                         saved.homes.remove(&id);
                     }
-                    Ok("Deleted")
+                    Ok(false)
                 })?;
                 drop(state);
-                sender.send_system_message(accent.sentence(&format!("{verb} home "), name));
+                sender.send_system_message(if created {
+                    msg!("homes.saved", name = name)
+                } else {
+                    msg!("homes.deleted", name = name)
+                });
             }
             Home | Homes | Warp | Spawn | Back => {
                 let destination = self.destination(&id, first)?;
@@ -1065,11 +1318,9 @@ impl Handler {
                         .map(|homes| homes.keys().cloned().collect::<Vec<_>>())
                         .unwrap_or_default();
                     let message = if names.is_empty() {
-                        accent
-                            .labeled("You have no homes. Set one with ", "/sethome")
-                            .click_suggest_command("/sethome ")
+                        msg!("homes.empty").click_suggest_command("/sethome ")
                     } else {
-                        let mut message = crate::notice("Homes: ");
+                        let mut message = crate::notice(&tr!("homes.list"));
                         for (index, name) in names.iter().enumerate() {
                             if index != 0 {
                                 message = message.add_child(crate::notice(", "));
@@ -1097,8 +1348,8 @@ impl Handler {
                     Ok(())
                 })?;
                 sender.send_system_message(match name {
-                    Some(name) => accent.sentence("Saved warp ", &name),
-                    None => accent.text("Spawn").add_child(crate::notice(" set.")),
+                    Some(name) => msg!("warps.saved", name = name),
+                    None => msg!("world.spawn_set"),
                 });
             }
             Top => {
@@ -1106,7 +1357,7 @@ impl Handler {
                     &self.state,
                     server,
                     &player,
-                    Destination::Saved(Location::top(&player)?, "the surface".into(), accent),
+                    Destination::Saved(Location::top(&player)?, tr!("teleport.surface"), accent),
                 )
                 .await?
             }
@@ -1118,32 +1369,25 @@ impl Handler {
                 let targets = state.cancel_requests(&id);
                 drop(state);
                 if targets.is_empty() {
-                    return Err("You have no outgoing teleport request.".into());
+                    return Err(tr!("teleport.no_outgoing"));
                 }
                 for target in targets.iter().filter_map(|id| online_id(server, id)) {
                     tell(
                         &target,
-                        format!("{} cancelled their teleport request.", player.get_name()),
+                        tr!("teleport.cancelled_other", player = player.get_name()),
                     );
                 }
-                feedback(sender, "Teleport request cancelled.");
+                feedback(sender, tr!("teleport.cancelled"));
             }
             Msg => {
+                crate::moderation::mute::check_direct(&self.state, &id)?;
                 let target = online(&self.state, server, args[0])?;
                 self.message(server, &player, &id, &target, args[1], Some(args[0]))
                     .await?
             }
             Reply => {
-                let target = self
-                    .state
-                    .lock()
-                    .unwrap()
-                    .replies
-                    .get(&id)
-                    .cloned()
-                    .ok_or("You have no recent private conversation.")?;
-                let target =
-                    online_id(server, &target).ok_or("That player is no longer online.")?;
+                let target = crate::moderation::mute::reply_target(&self.state, &id)?;
+                let target = online_id(server, &target).ok_or_else(|| tr!("general.offline"))?;
                 self.message(server, &player, &id, &target, args[0], None)
                     .await?;
             }
@@ -1151,7 +1395,7 @@ impl Handler {
                 let target = visible(&self.state, server, args[0])?;
                 let target_id = player_id(&target);
                 if target_id == id {
-                    return Err("You cannot ignore yourself.".into());
+                    return Err(tr!("chat.ignore_self"));
                 }
                 let ignored = self.state.lock().unwrap().update(|saved| {
                     let ignored = saved.ignored.entry(id.clone()).or_default();
@@ -1164,16 +1408,15 @@ impl Handler {
                     ignored.insert(target_id);
                     Ok(true)
                 })?;
-                let verb = if ignored {
-                    "Ignoring"
+                sender.send_system_message(if ignored {
+                    msg!("chat.ignore", player = target.get_name())
                 } else {
-                    "No longer ignoring"
-                };
-                sender
-                    .send_system_message(accent.sentence(&format!("{verb} "), &target.get_name()));
+                    msg!("chat.unignore", player = target.get_name())
+                });
             }
             Rules | Motd | DelWarp | Gm | Mode(_) | Native(_) | Money(_) | Heal | Feed | Fly
-            | Ping | Utility(_) | Help | List | Tp | TpHere | TpAll => {
+            | Ping | Moderate(_) | Utility(_) | Help | Pess | Timezone | Gc | List | Tp
+            | TpHere | TpAll => {
                 unreachable!("handled before the player check")
             }
         }
@@ -1195,7 +1438,7 @@ impl Handler {
                         .and_then(|homes| homes.get(&name))
                         .cloned()
                         .map(|location| Some(saved(location, &name)))
-                        .ok_or_else(|| format!("No home named '{name}'."));
+                        .ok_or_else(|| tr!("homes.not_found", name = name));
                 }
                 Ok(homes
                     .and_then(|homes| {
@@ -1215,20 +1458,20 @@ impl Handler {
                     .get(&name)
                     .cloned()
                     .map(|location| Some(saved(location, &name)))
-                    .ok_or_else(|| format!("No warp named '{name}'."))
+                    .ok_or_else(|| tr!("warps.not_found", name = name))
             }
             Spawn => state
                 .saved
                 .spawn
                 .clone()
-                .map(|location| Some(saved(location, "spawn")))
-                .ok_or_else(|| "Spawn has not been set. Ask an operator to use /setspawn.".into()),
+                .map(|location| Some(saved(location, &tr!("teleport.spawn"))))
+                .ok_or_else(|| tr!("teleport.no_spawn")),
             Back => state
                 .back
                 .get(id)
                 .cloned()
-                .map(|location| Some(saved(location, "your previous location")))
-                .ok_or_else(|| "You have no previous plugin teleport.".into()),
+                .map(|location| Some(saved(location, &tr!("teleport.previous"))))
+                .ok_or_else(|| tr!("teleport.no_back")),
             _ => unreachable!("only teleport commands have a destination"),
         }
     }
@@ -1243,14 +1486,10 @@ impl Handler {
             .has_permission("minecraft:command.teleport".into())
             .await
         {
-            return Err("You don't have permission to teleport players.".into());
+            return Err(tr!("teleport.denied"));
         }
         let lookup = |name: &str| visible(&self.state, server, name);
-        let here = || {
-            sender
-                .as_player()
-                .ok_or("Specify a destination player from the console.")
-        };
+        let here = || sender.as_player().ok_or_else(|| tr!("general.destination"));
         let (traveler, host) = match (self.action, args) {
             (Tp, [name]) => (here()?, lookup(name)?),
             (Tp, [from, to]) => (lookup(from)?, lookup(to)?),
@@ -1274,9 +1513,11 @@ impl Handler {
                 }
                 feedback(
                     sender,
-                    format!(
-                        "Teleported {moved} player(s) to {}. Failed: {failed}.",
-                        host.get_name()
+                    tr!(
+                        "teleport.all",
+                        moved = moved,
+                        target = host.get_name(),
+                        failed = failed
                     ),
                 );
                 return Ok(());
@@ -1290,7 +1531,11 @@ impl Handler {
         {
             feedback(
                 sender,
-                format!("Teleported {} to {}.", traveler.get_name(), host.get_name()),
+                tr!(
+                    "teleport.direct",
+                    player = traveler.get_name(),
+                    target = host.get_name()
+                ),
             );
         }
         Ok(())
@@ -1306,7 +1551,7 @@ impl Handler {
         let targets = if let Some(name) = target {
             let player = visible(&self.state, server, name)?;
             if id == player_id(&player) {
-                return Err("You cannot send yourself a teleport request.".into());
+                return Err(tr!("teleport.self_request"));
             }
             vec![player]
         } else {
@@ -1317,14 +1562,14 @@ impl Handler {
         let mut state = self.state.lock().unwrap();
         state.expire_requests();
         if state.vanished.contains_key(id) {
-            return Err("Turn off vanish before sending teleport requests.".into());
+            return Err(tr!("teleport.vanished"));
         }
         targets.retain(|(to, _)| to != id && !state.vanished.contains_key(to));
         if targets.is_empty() {
-            return Err("No other players are available.".into());
+            return Err(tr!("teleport.no_targets"));
         }
         if state.requests.keys().any(|(from, _)| from == id) {
-            return Err("You already have an outgoing request. Use /tpacancel first.".into());
+            return Err(tr!("teleport.existing_request"));
         }
         let seconds = state.config.teleports.request_timeout_seconds;
         let expires_at = Instant::now() + Duration::from_secs(seconds.into());
@@ -1340,35 +1585,34 @@ impl Handler {
         drop(state);
         let name = player.get_name();
         let invitation = if bring_here {
-            format!("{name} wants you to teleport to them.")
+            tr!("teleport.request_here", name = name)
         } else {
-            format!("{name} wants to teleport to you.")
+            tr!("teleport.request", name = name)
         };
         let button = |command: &str, accent: Accent| {
             let command = format!("/{command} {name}");
             accent
-                .text(&format!(" [{command}]"))
+                .text(&tr!("teleport.button", command = command))
                 .click_run_command(&command)
         };
         for (_, target) in &targets {
             target.send_system_message(
-                Accent::Teleport
-                    .labeled(&format!("{invitation} Expires in "), &format!("{seconds}s"))
-                    .add_child(crate::notice(".\n"))
-                    .add_child(button("tpaccept", Accent::Teleport))
-                    .add_child(button("tpdeny", Accent::Error)),
+                msg!(
+                    "teleport.invitation",
+                    invitation = invitation,
+                    seconds = seconds
+                )
+                .add_child(button("tpaccept", Accent::Teleport))
+                .add_child(button("tpdeny", Accent::Error)),
                 false,
             );
         }
         let recipient = if targets.len() == 1 {
             targets[0].1.get_name()
         } else {
-            format!("{} players", targets.len())
+            tr!("teleport.count", count = targets.len())
         };
-        player.send_system_message(
-            Accent::Teleport.sentence("Request sent to ", &recipient),
-            false,
-        );
+        player.send_system_message(msg!("teleport.sent", recipient = recipient), false);
         Ok(())
     }
 
@@ -1390,13 +1634,9 @@ impl Handler {
                 .requests
                 .keys()
                 .filter(|(from, to)| to == id && named_id.as_ref().is_none_or(|name| from == name));
-            let (from, _) = matching
-                .next()
-                .ok_or("No pending teleport request matches.")?;
+            let (from, _) = matching.next().ok_or_else(|| tr!("teleport.no_request"))?;
             if matching.next().is_some() {
-                return Err(
-                    "You have multiple requests; specify the requesting player's name.".into(),
-                );
+                return Err(tr!("teleport.ambiguous"));
             }
             let from = from.clone();
             let request = state
@@ -1407,13 +1647,13 @@ impl Handler {
         };
         let requester = named
             .or_else(|| online_id(server, &from))
-            .ok_or("That player is no longer online.")?;
+            .ok_or_else(|| tr!("general.offline"))?;
         if matches!(self.action, Deny) {
             tell(
                 &requester,
-                format!("{} declined your teleport request.", player.get_name()),
+                tr!("teleport.declined", player = player.get_name()),
             );
-            tell(player, "Teleport request denied.");
+            tell(player, tr!("teleport.denied_request"));
             return Ok(());
         }
         let (traveler, target) = if request.bring_here {
@@ -1430,15 +1670,12 @@ impl Handler {
         .await
         {
             if from != id {
-                crate::warn(
-                    &requester,
-                    format!("Teleport request could not start: {error}"),
-                );
+                crate::warn(&requester, tr!("teleport.request_failed", error = error));
             }
             return Err(error);
         }
-        tell(&requester, "Teleport request accepted.");
-        tell(player, "Teleport request accepted.");
+        tell(&requester, tr!("teleport.accepted"));
+        tell(player, tr!("teleport.accepted"));
         Ok(())
     }
 
@@ -1453,12 +1690,12 @@ impl Handler {
     ) -> Result<(), String> {
         let target_id = player_id(target);
         if target_id == id || message.trim().is_empty() {
-            return Err("A private message needs another player and a message.".into());
+            return Err(tr!("chat.empty"));
         }
         let offline = || {
             typed_name.map_or_else(
-                || "That player is no longer online.".to_owned(),
-                |name| format!("Player '{name}' is not online."),
+                || tr!("general.offline"),
+                |name| tr!("general.player_not_found", name = name),
             )
         };
         let (spies, away, action_bar, sound, hidden) = {
@@ -1475,13 +1712,14 @@ impl Handler {
                 return Err(if hidden {
                     offline()
                 } else {
-                    "You cannot send a private message to that player.".into()
+                    tr!("chat.blocked")
                 });
             }
             if !hidden {
                 state.replies.insert(id.into(), target_id.clone());
             }
             state.replies.insert(target_id.clone(), id.into());
+            state.last_senders.insert(target_id.clone(), id.into());
             (
                 if hidden {
                     Default::default()
@@ -1503,31 +1741,26 @@ impl Handler {
                     .await
             {
                 observer.send_system_message(
-                    Accent::Message
-                        .text(&format!(
-                            "[Spy: {} → {}] ",
-                            player.get_name(),
-                            target.get_name()
-                        ))
-                        .add_child(crate::notice(message)),
+                    msg!(
+                        "chat.spy",
+                        sender = player.get_name(),
+                        target = target.get_name(),
+                        message = message
+                    ),
                     false,
                 );
             }
         }
         let sender_name = player.get_name();
         target.send_system_message(
-            Accent::Message
-                .text(&format!("[{sender_name} → you] "))
-                .add_child(crate::notice(message)),
+            msg!("chat.received", sender = sender_name, message = message),
             false,
         );
         if action_bar {
             crate::vanish::notification(
                 &self.state,
                 target,
-                Accent::Message
-                    .text(&format!("[{sender_name}] "))
-                    .add_child(crate::notice(message)),
+                msg!("chat.action_bar", sender = sender_name, message = message),
             );
         }
         if sound {
@@ -1537,18 +1770,11 @@ impl Handler {
             return Err(offline());
         }
         player.send_system_message(
-            Accent::Message
-                .text(&format!("[You → {}] ", target.get_name()))
-                .add_child(crate::notice(message)),
+            msg!("chat.sent", target = target.get_name(), message = message),
             false,
         );
         if away {
-            player.send_system_message(
-                Accent::Message
-                    .text(&target.get_name())
-                    .add_child(crate::notice(" is currently AFK.")),
-                false,
-            );
+            player.send_system_message(msg!("chat.away", player = target.get_name()), false);
         }
         Ok(())
     }
@@ -1563,10 +1789,10 @@ fn save_home(
     let name = requested.unwrap_or("home");
     if homes.contains_key(name) {
         if requested.is_none() {
-            return Err("You already have a default home. Use /sethome home to replace it.".into());
+            return Err(tr!("homes.default_exists"));
         }
     } else if homes.len() >= limit {
-        return Err(format!("You can save up to {limit} homes."));
+        return Err(tr!("homes.limit", limit = limit));
     }
     homes.insert(name.to_owned(), location);
     Ok(())
@@ -1579,7 +1805,7 @@ fn location_name(value: &str) -> Result<String, String> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
     {
-        return Err("Names must be 1–32 letters, digits, underscores, or hyphens.".into());
+        return Err(tr!("general.invalid_name"));
     }
     Ok(value.to_ascii_lowercase())
 }
@@ -1587,7 +1813,7 @@ fn location_name(value: &str) -> Result<String, String> {
 fn list<'a>(names: impl Iterator<Item = &'a String>) -> String {
     let mut names = names.map(String::as_str).peekable();
     if names.peek().is_none() {
-        return "none".into();
+        return tr!("general.none");
     }
     names.collect::<Vec<_>>().join(", ")
 }
@@ -1640,15 +1866,13 @@ pub(crate) fn visible_match(
         found = Some(player);
     }
     if ambiguous {
-        return Err(format!(
-            "Multiple players match '{name}'. Type more of the name or use Tab."
-        ));
+        return Err(tr!("general.ambiguous", name = name));
     }
     Ok(found)
 }
 
 pub(crate) fn visible(shared: &Shared, server: &Server, name: &str) -> Result<Player, String> {
-    visible_match(shared, server, name)?.ok_or_else(|| format!("Player '{name}' is not online."))
+    visible_match(shared, server, name)?.ok_or_else(|| tr!("general.player_not_found", name = name))
 }
 
 fn gamemode(input: &str) -> Result<(GameMode, &'static str), String> {
@@ -1658,7 +1882,7 @@ fn gamemode(input: &str) -> Result<(GameMode, &'static str), String> {
         "2" | "a" | "adventure" => (GameMode::Adventure, "adventure"),
         "3" | "sp" | "spectator" => (GameMode::Spectator, "spectator"),
         _ => {
-            return Err("Use /gm <0|1|2|3|survival|creative|adventure|spectator> [player].".into());
+            return Err(tr!("world.mode_usage"));
         }
     })
 }
@@ -1666,6 +1890,16 @@ fn gamemode(input: &str) -> Result<(GameMode, &'static str), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tempban_exposes_separate_arguments() {
+        let (_, _, _, args, optional, _) = definitions()
+            .iter()
+            .find(|(_, name, ..)| *name == "tempban")
+            .unwrap();
+        assert_eq!(*args, ["player", "duration", "reason"]);
+        assert!(*optional);
+    }
 
     #[test]
     fn replacing_default_home_requires_its_name_even_at_the_limit() {

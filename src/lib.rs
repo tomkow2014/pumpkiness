@@ -1,11 +1,17 @@
+#[macro_use]
+mod locale;
+mod chat;
 mod commands;
 mod economy;
 mod extras;
+mod history;
 mod inspect;
 mod location;
 mod mobs;
+mod moderation;
 mod state;
 mod teleport;
+mod timezone;
 mod tools;
 mod vanish;
 
@@ -16,14 +22,13 @@ use std::{
 
 use pumpkin_plugin_api::{
     Context, Player, Plugin, PluginMetadata, Server,
-    common::{NamedColor, RgbColor},
     events::{
         BlockBreakEvent, BlockPlaceEvent, EntityTargetEvent, EntityTargetLivingEntityEvent,
         EventHandler, EventPriority, EventRef, InventoryClickEvent, InventoryCloseEvent,
         PacketReceivedEvent, PlayerAnimationEvent, PlayerChatEvent, PlayerCommandPreprocessEvent,
         PlayerInteractEntityEvent, PlayerInteractEvent, PlayerJoinEvent, PlayerLeaveEvent,
     },
-    permissions::FS_WRITE_DATA,
+    permissions::{FS_WRITE_DATA, SYS_INFO_RAM},
     register_plugin, scheduler,
     text::TextComponent,
     uuid,
@@ -47,7 +52,7 @@ impl Plugin for PumpkinEss {
             description: env!("CARGO_PKG_DESCRIPTION").into(),
             authors: vec!["PumpkinEss contributors".into()],
             dependencies: vec![],
-            permissions: vec![FS_WRITE_DATA.into()],
+            permissions: vec![FS_WRITE_DATA.into(), SYS_INFO_RAM.into()],
         }
     }
 
@@ -56,19 +61,13 @@ impl Plugin for PumpkinEss {
             &context.get_data_folder(),
         ))?));
         commands::register(&context, &state).await?;
+        moderation::register(&context);
         *self.0.lock().unwrap() = Some(state.clone());
-        let messages = state
-            .lock()
-            .unwrap()
-            .config
-            .messages
-            .route_private_message_aliases;
         let aliases = BuiltinAliases {
-            messages,
             state: state.clone(),
         };
         context.register_event_handler::<PacketReceivedEvent, _>(
-            SuggestionAliases(messages),
+            SuggestionAliases(state.clone()),
             EventPriority::High,
             true,
         );
@@ -153,12 +152,11 @@ impl Plugin for PumpkinEss {
                 state.teleports.expire_cooldowns();
             }
         });
-        if state.lock().unwrap().config.teleports.warmup_seconds > 0 {
-            scheduler::schedule_repeating_task(1, 1, move |server| {
-                let state = state.clone();
-                async move { teleport::tick(&state, &server).await }
-            });
-        }
+        // A reload can enable warmups even if the server started without them.
+        scheduler::schedule_repeating_task(1, 1, move |server| {
+            let state = state.clone();
+            async move { teleport::tick(&state, &server).await }
+        });
         Ok(())
     }
 
@@ -166,6 +164,9 @@ impl Plugin for PumpkinEss {
         let shared = self.0.lock().unwrap().take();
         if let Some(shared) = shared {
             let server = context.get_server();
+            for player in server.get_all_players() {
+                history::logout(&shared, &player);
+            }
             let hidden = std::mem::take(&mut shared.lock().unwrap().vanished);
             for (id, previous) in hidden {
                 if let Some(player) = teleport::online(&server, &id) {
@@ -181,12 +182,20 @@ impl Plugin for PumpkinEss {
 register_plugin!(PumpkinEss);
 
 struct BuiltinAliases {
-    messages: bool,
     state: Shared,
 }
 
 // Native suggestions run before command preprocessing and include hidden players.
-struct SuggestionAliases(bool);
+struct SuggestionAliases(Shared);
+
+fn route_messages(state: &Shared) -> bool {
+    state
+        .lock()
+        .unwrap()
+        .config
+        .messages
+        .route_private_message_aliases
+}
 
 impl EventHandler<PacketReceivedEvent> for SuggestionAliases {
     async fn handle(&self, _: Server, handle: EventRef<'_, PacketReceivedEvent>) {
@@ -206,9 +215,9 @@ impl EventHandler<PacketReceivedEvent> for SuggestionAliases {
         // Same-width aliases preserve both packet lengths and completion offsets.
         // Pumpkin applies changes to raw_payload, not the decoded packet view.
         let alias = match command.to_ascii_lowercase().as_str() {
-            "/msg" if self.0 => "/epm",
-            "/tell" if self.0 => "/emsg",
-            "/w" if self.0 => "/m",
+            "/msg" if route_messages(&self.0) => "/epm",
+            "/tell" if route_messages(&self.0) => "/emsg",
+            "/w" if route_messages(&self.0) => "/m",
             "/tp" if !args.contains('@') && args.matches(' ').count() <= 1 => "/to",
             _ => return,
         };
@@ -229,17 +238,33 @@ impl EventHandler<PlayerCommandPreprocessEvent> for BuiltinAliases {
             let command = event.command.trim_start();
             let command = command.strip_prefix('/').unwrap_or(command);
             let end = command.find(char::is_whitespace).unwrap_or(command.len());
+            if let Some(reason) =
+                moderation::mute::command_denial(&self.state, &event.player, &command[..end])
+            {
+                event.cancelled = true;
+                warn(&event.player, reason);
+                let _ = handle.set(event);
+                return;
+            }
             let rest = &command[end..];
             if !command[..end].eq_ignore_ascii_case("afk") {
                 tools::return_from_afk(&self.state, &server, &event.player);
             }
             let args = rest.split_whitespace().collect::<Vec<_>>();
+            if let Some(routed) = moderation::route(command) {
+                event.command = routed;
+                let _ = handle.set(event);
+                return;
+            }
             match command[..end].to_ascii_lowercase().as_str() {
+                "tps" if args.is_empty() => event.command = "gc".into(),
                 "list" if args.is_empty() => event.command = "ls".into(),
                 "tp" if args.len() <= 2 && !rest.contains('@') => {
                     event.command = format!("etp{rest}")
                 }
-                "msg" | "tell" | "w" if self.messages => event.command = format!("emsg{rest}"),
+                "msg" | "tell" | "w" if route_messages(&self.state) => {
+                    event.command = format!("emsg{rest}")
+                }
                 "i" | "ei" => event.command = format!("eitem{rest}"),
                 "gamemode" if !rest.contains('@') && args.len() <= 2 => {
                     event.command = format!("gm{rest}")
@@ -285,16 +310,30 @@ impl EventHandler<PlayerChatEvent> for PlayerEvents {
         if let Ok(mut event) = handle.get()
             && !event.cancelled
         {
+            if let Some(reason) =
+                moderation::mute::message(&self.0, &player_id(&event.player), "mute.blocked")
+            {
+                warn(&event.player, reason);
+                event.cancelled = true;
+                let _ = handle.set(event);
+                return;
+            }
             if self.vanish_settings(&event.player).is_some_and(|s| !s.chat) {
-                warn(
-                    &event.player,
-                    "Public chat is disabled while vanished. Use /vchat on.",
-                );
+                warn(&event.player, tr!("vanish.chat_disabled"));
                 event.cancelled = true;
                 let _ = handle.set(event);
                 return;
             }
             tools::return_from_afk(&self.0, &server, &event.player);
+            let template = {
+                let state = self.0.lock().unwrap();
+                let chat = &state.config.chat;
+                chat.enabled.then(|| chat.format.clone())
+            };
+            if let Some(template) = template {
+                event.message = chat::format(&template, &event.player, &event.message);
+                let _ = handle.set(event);
+            }
         }
     }
 }
@@ -331,6 +370,7 @@ impl EventHandler<EntityTargetLivingEntityEvent> for PlayerEvents {
 impl EventHandler<PlayerJoinEvent> for PlayerEvents {
     async fn handle(&self, server: Server, handle: EventRef<'_, PlayerJoinEvent>) {
         let Ok(mut event) = handle.get() else { return };
+        let first = history::join(&self.0, &event.player);
         extras::hide_on_join(&self.0, &server, &event.player);
         let join_vanished = self.0.lock().unwrap().config.vanish.join_vanished;
         if join_vanished
@@ -346,15 +386,34 @@ impl EventHandler<PlayerJoinEvent> for PlayerEvents {
             use pumpkin_plugin_api::logging::{LogLevel, log};
             log(LogLevel::Error, &error);
         }
-        let motd = self.0.lock().unwrap().config.messages.motd.clone();
+        let (motd, announcement) = {
+            let state = self.0.lock().unwrap();
+            let config = &state.config;
+            let announcements = &config.announcements;
+            (
+                config.messages.motd.clone(),
+                announcements
+                    .enabled
+                    .then(|| announcements.join_template(first).to_owned()),
+            )
+        };
         for line in motd {
             tell(&event.player, line);
         }
         // Pumpkin's join and leave events cancel only the public announcement.
         if self.vanish_settings(&event.player).is_some() {
             event.cancelled = true;
-            let _ = handle.set(event);
+        } else if let Some(template) = announcement {
+            chat::announce(
+                &template,
+                &event.player,
+                &mut event.join_message,
+                &mut event.cancelled,
+            );
+        } else {
+            return;
         }
+        let _ = handle.set(event);
     }
 }
 
@@ -362,13 +421,28 @@ impl EventHandler<PlayerLeaveEvent> for PlayerEvents {
     async fn handle(&self, server: Server, handle: EventRef<'_, PlayerLeaveEvent>) {
         let Ok(mut event) = handle.get() else { return };
         let id = player_id(&event.player);
-        let previous = self.0.lock().unwrap().vanished.get(&id).copied();
+        let (previous, announcement) = {
+            let state = self.0.lock().unwrap();
+            let announcements = &state.config.announcements;
+            (
+                state.vanished.get(&id).copied(),
+                announcements.enabled.then(|| announcements.leave.clone()),
+            )
+        };
         if let Some(previous) = previous {
             event.cancelled = true;
             extras::visibility(&server, &event.player, false, previous);
+        } else if let Some(template) = announcement {
+            chat::announce(
+                &template,
+                &event.player,
+                &mut event.leave_message,
+                &mut event.cancelled,
+            );
         }
         teleport::cancel_for_disconnect(&self.0, &server, &id);
-        extras::record_logout(&self.0, id, event.player.get_name());
+        moderation::on_leave(&self.0, &server, &event.player);
+        history::logout(&self.0, &event.player);
         let _ = handle.set(event);
     }
 }
@@ -394,29 +468,21 @@ enum Accent {
 
 impl Accent {
     fn text(self, value: &str) -> TextComponent {
-        let (r, g, b) = match self {
-            Self::Economy => (151, 193, 158),
-            Self::Home => (148, 189, 222),
-            Self::Warp => (184, 166, 219),
-            Self::Teleport => (133, 199, 193),
-            Self::Message => (213, 158, 186),
-            Self::Utility => (216, 192, 146),
-            Self::Error => (217, 139, 139),
+        let color = match self {
+            Self::Economy => "economy",
+            Self::Home => "home",
+            Self::Warp => "warp",
+            Self::Teleport => "teleport",
+            Self::Message => "message",
+            Self::Utility => "highlight",
+            Self::Error => "error",
         };
-        TextComponent::text(value).color_rgb(RgbColor { r, g, b })
-    }
-
-    fn labeled(self, label: &str, value: &str) -> TextComponent {
-        notice(label).add_child(self.text(value))
-    }
-
-    fn sentence(self, label: &str, value: &str) -> TextComponent {
-        self.labeled(label, value).add_child(notice("."))
+        locale::component(color, value)
     }
 }
 
 fn notice(message: &str) -> TextComponent {
-    TextComponent::text(message).color_named(NamedColor::Gray)
+    locale::component("primary", message)
 }
 
 fn failure(message: &str) -> TextComponent {

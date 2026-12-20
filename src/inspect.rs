@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::{Accent, PlayerEvents, Shared, player_id, teleport::online, tools, warn};
+use crate::{PlayerEvents, Shared, player_id, teleport::online, tools, warn};
 use pumpkin_plugin_api::{
     Inventory, ItemStack, Player, Server,
     common::ClickType,
@@ -33,10 +33,11 @@ pub async fn open(shared: &Shared, player: &Player, target: &Player) {
     let edit = viewer != id && player.has_permission(EDIT.into()).await;
     let gui = Gui::new(
         Screen::Generic9x5,
-        Accent::Utility.labeled(
-            if edit { "Edit: " } else { "Inventory: " },
-            &target.get_name(),
-        ),
+        if edit {
+            msg!("inspect.edit", player = target.get_name())
+        } else {
+            msg!("inspect.view", player = target.get_name())
+        },
     );
     // The display is always locked. Only the click handler can transfer real items.
     gui.set_allow_grab_items(false).await;
@@ -121,7 +122,7 @@ impl EventHandler<InventoryClickEvent> for PlayerEvents {
             ClickType::NumberKey if (0..9).contains(&button) => Some(button as u8),
             ClickType::ShiftLeft | ClickType::ShiftRight => {
                 let Some(empty) = inventory.as_inventory().first_empty() else {
-                    warn(&viewer, "Make room in your inventory first.");
+                    warn(&viewer, tr!("inspect.inventory_full"));
                     return;
                 };
                 Some(empty as u8)
@@ -131,7 +132,7 @@ impl EventHandler<InventoryClickEvent> for PlayerEvents {
         let live = target.get_inventory_item(index);
         if !unchanged(&live, view.display.get_item(slot as u32)).await {
             view.display.set_item(slot as u32, live).await;
-            warn(&viewer, "That slot changed. Check it and click again.");
+            warn(&viewer, tr!("inspect.changed"));
             return;
         }
         let incoming = match other_slot {
@@ -142,7 +143,7 @@ impl EventHandler<InventoryClickEvent> for PlayerEvents {
             && let Some(item) = &incoming
             && item.get_count().await != 1
         {
-            warn(&viewer, "Only a single item can go in an armor slot.");
+            warn(&viewer, tr!("inspect.armor"));
             return;
         }
         {

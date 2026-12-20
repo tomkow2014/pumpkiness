@@ -36,21 +36,22 @@ impl Location {
             .into_iter()
             .find(|world| self.matches(world))
             .ok_or_else(|| {
-                format!(
-                    "World '{}' ({}) is unavailable.",
-                    self.world, self.dimension
+                tr!(
+                    "location.unavailable",
+                    world = self.world,
+                    dimension = self.dimension
                 )
             })
     }
 
     pub fn home(server: &Server, player: &Player) -> Result<Self, String> {
         if player.get_health() <= 0.0 {
-            return Err("Respawn before setting a home.".into());
+            return Err(tr!("location.dead"));
         }
         let location = Self::of(player);
         location
             .safe_position(&location.world(server)?)
-            .map_err(|reason| format!("Home not saved. {reason}"))?;
+            .map_err(|reason| tr!("homes.failure", reason = reason))?;
         Ok(location)
     }
 
@@ -68,7 +69,7 @@ impl Location {
                 1.0
             };
         if location.y >= surface - 0.01 {
-            return Err("You are already at the top.".into());
+            return Err(tr!("location.already_top"));
         }
         location.y = surface;
         location.safe_position(&world)?;
@@ -103,7 +104,7 @@ impl Location {
             (z.floor() as i32).div_euclid(16),
         );
         if !world.is_chunk_loaded(cx, cz) && world.load_chunk(cx, cz, false).await.is_none() {
-            return Err("The destination chunk is unavailable.".into());
+            return Err(tr!("location.chunk_unavailable"));
         }
         let position = self.safe_position(&world)?;
         self.move_player(server, player, world, position).await
@@ -125,7 +126,7 @@ impl Location {
         position: Position,
     ) -> Result<(), String> {
         if player.get_health() <= 0.0 || server.get_player_by_uuid(player.get_id()).is_none() {
-            return Err("The traveler is no longer available.".into());
+            return Err(tr!("location.traveler_unavailable"));
         }
         if self.matches(&player.get_world()) {
             player
@@ -142,7 +143,7 @@ impl Location {
             || (actual.1 - position.1).abs() > 0.01
             || (actual.2 - position.2).abs() > 0.01
         {
-            return Err("Pumpkin did not move you to the requested destination.".into());
+            return Err(tr!("location.move_failed"));
         }
         Ok(())
     }
@@ -168,7 +169,7 @@ impl Location {
             || self.y < f64::from(world.get_min_y()) + 1.0
             || self.y > 1024.0
         {
-            return Err("The destination is outside the supported world bounds.".into());
+            return Err(tr!("location.out_of_bounds"));
         }
         let x = self.x.floor() as i32;
         let y = self.y.floor() as i32;
@@ -179,7 +180,7 @@ impl Location {
         if !border.contains(position.0 - 0.3, position.2 - 0.3)
             || !border.contains(position.0 + 0.3, position.2 + 0.3)
         {
-            return Err("The destination is outside the world border.".into());
+            return Err(tr!("location.world_border"));
         }
         Ok(position)
     }
@@ -195,7 +196,7 @@ impl Location {
             .get_chunk(x.div_euclid(16), z.div_euclid(16))
             .is_none()
         {
-            return Err("The destination chunk is not loaded.".into());
+            return Err(tr!("location.chunk_unloaded"));
         }
         let block = |y| world.get_block_state(BlockPos { x, y, z });
         let floor = block(y - 1);
@@ -206,9 +207,7 @@ impl Location {
             || !block(y).is_air
             || !block(y + 1).is_air
         {
-            return Err(
-                "The destination needs a safe full block and two clear blocks above it.".into(),
-            );
+            return Err(tr!("location.unsafe"));
         }
         Ok(position)
     }

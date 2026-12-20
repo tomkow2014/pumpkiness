@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use crate::{
-    Accent, PlayerEvents, Shared, extras::BeforeVanish, player_id, state::VanishConfig, teleport,
-    tools, warn,
+    PlayerEvents, Shared, extras::BeforeVanish, player_id, state::VanishConfig, teleport, tools,
+    warn,
 };
 use pumpkin_plugin_api::{
     Player, Server, World,
@@ -40,20 +40,21 @@ pub fn show_status(player: &Player, session: BeforeVanish) {
     if Instant::now() < session.status_after {
         return;
     }
-    let setting = |label, enabled| {
+    let setting = |enabled| {
         if enabled {
-            Accent::Economy.labeled(label, "ON")
+            tr!("vanish.on")
         } else {
-            Accent::Error.labeled(label, "OFF")
+            tr!("vanish.off")
         }
     };
     let settings = session.settings;
     player.send_system_message(
-        Accent::Warp
-            .text("Vanished")
-            .add_child(setting(" · Chat: ", settings.chat))
-            .add_child(setting(" · Interact: ", settings.interactions))
-            .add_child(setting(" · Silent chests: ", settings.silent_chests)),
+        msg!(
+            "vanish.status",
+            chat = setting(settings.chat),
+            interact = setting(settings.interactions),
+            chests = setting(settings.silent_chests)
+        ),
         true,
     );
 }
@@ -135,7 +136,7 @@ impl EventHandler<PlayerInteractEvent> for PlayerEvents {
             && let Some(pos) = event.clicked_pos
             && preview(player, pos).await.is_none()
         {
-            warn(player, "Cannot inspect this chest.");
+            warn(player, tr!("vanish.chest_failed"));
         }
         event.cancelled = true;
         let _ = handle.set(event);
@@ -194,7 +195,7 @@ async fn preview(player: &Player, pos: BlockPos) -> Option<()> {
     } else {
         Screen::Generic9x3
     };
-    let gui = Gui::new(screen, TextComponent::text("Chest (read only)"));
+    let gui = Gui::new(screen, msg!("vanish.chest"));
     gui.set_allow_grab_items(false).await;
     gui.set_allow_put_items(false).await;
     let display = gui.get_inventory().await;

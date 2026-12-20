@@ -1,4 +1,4 @@
-use crate::{Accent, Shared, mobs::MOBS, notice, player_id};
+use crate::{Shared, mobs::MOBS, player_id};
 use pumpkin_plugin_api::{
     ItemStack, Player, Server,
     common::{BlockPos, NbtTag, NbtTree},
@@ -7,11 +7,12 @@ use pumpkin_plugin_api::{
 use std::time::Instant;
 
 fn announce(shared: &Shared, server: &Server, player: &Player, away: bool) {
-    let suffix = if away { " is now AFK." } else { " is back." };
     let message = || {
-        Accent::Utility
-            .text(&player.get_name())
-            .add_child(notice(suffix))
+        if away {
+            msg!("activity.away", player = player.get_name())
+        } else {
+            msg!("activity.back", player = player.get_name())
+        }
     };
     if shared
         .lock()
@@ -132,17 +133,20 @@ pub fn edit_sign(player: &Player, side: Option<&str>) -> Result<(), String> {
     let front = match side.unwrap_or("front") {
         "front" => true,
         "back" => false,
-        _ => return Err("Use /editsign [front|back].".into()),
+        _ => return Err(tr!("tools.sign_usage")),
     };
-    let aim = "Look at a sign within five blocks.";
-    let pos = player.get_target_block_exact(5., false).ok_or(aim)?.pos;
+    let aim = || tr!("tools.sign_target");
+    let pos = player
+        .get_target_block_exact(5., false)
+        .ok_or_else(aim)?
+        .pos;
     let waxed = match player.get_world().get_block_entity(pos) {
         Some(BlockEntityType::SignBlockEntity(sign)) => sign.is_waxed(),
         Some(BlockEntityType::HangingSignBlockEntity(sign)) => sign.is_waxed(),
-        _ => return Err(aim.into()),
+        _ => return Err(aim()),
     };
     if waxed {
-        return Err("That sign is waxed.".into());
+        return Err(tr!("tools.sign_waxed"));
     }
     player.open_sign_editor(pos, front);
     Ok(())
@@ -153,7 +157,7 @@ pub async fn spawn(player: &Player, input: &str) -> Result<(), String> {
         .has_permission("minecraft:command.summon".into())
         .await
     {
-        return Err("You don't have permission to summon mobs.".into());
+        return Err(tr!("tools.mob_denied"));
     }
     let mut words = input.split_whitespace();
     let name = words.next().unwrap_or_default().to_ascii_lowercase();
@@ -161,23 +165,23 @@ pub async fn spawn(player: &Player, input: &str) -> Result<(), String> {
     let &(_, kind) = MOBS
         .iter()
         .find(|(name, _)| *name == key)
-        .ok_or("Choose a summonable mob, such as cow or zombie.")?;
+        .ok_or_else(|| tr!("tools.invalid_mob"))?;
     let count = words
         .next()
         .unwrap_or("1")
         .parse::<u8>()
         .ok()
         .filter(|n| (1..=10).contains(n) && words.next().is_none())
-        .ok_or("Use /mob <mob> [amount] with an amount from 1 to 10.")?;
+        .ok_or_else(|| tr!("tools.mob_usage"))?;
     let BlockPos { x, y, z } = player
         .get_target_block_exact(32., false)
-        .ok_or("Look at a block within 32 blocks.")?
+        .ok_or_else(|| tr!("tools.mob_target"))?
         .pos;
     let world = player.get_world();
     if y + 2 >= world.get_max_y()
         || !(y + 1..=y + 2).all(|y| world.get_block_state(BlockPos { x, y, z }).is_air)
     {
-        return Err("Choose a block with open space above it.".into());
+        return Err(tr!("tools.mob_space"));
     }
     let pos = (f64::from(x) + 0.5, f64::from(y + 1), f64::from(z) + 0.5);
     for _ in 0..count {
@@ -185,9 +189,9 @@ pub async fn spawn(player: &Player, input: &str) -> Result<(), String> {
     }
     let mob = key.replace('_', " ");
     let message = if count == 1 {
-        Accent::Utility.sentence("Spawned ", &mob)
+        msg!("tools.spawn", mob = mob)
     } else {
-        Accent::Utility.sentence(&format!("Spawned {count} mobs: "), &mob)
+        msg!("tools.spawn_many", count = count, mob = mob)
     };
     player.send_system_message(message, false);
     Ok(())
@@ -203,30 +207,30 @@ fn field(tree: &NbtTree, index: u32, key: &str) -> Option<u32> {
         .map(|e| e.value)
 }
 
-fn unlock(tree: &mut NbtTree, name: &str) -> Result<(), &'static str> {
-    const INVALID: &str = "This book has no readable signed content.";
-    let id = field(tree, tree.root, "id").ok_or(INVALID)?;
-    let components = field(tree, tree.root, "components").ok_or(INVALID)?;
+fn unlock(tree: &mut NbtTree, name: &str) -> Result<(), String> {
+    let invalid = || tr!("tools.invalid_book");
+    let id = field(tree, tree.root, "id").ok_or_else(invalid)?;
+    let components = field(tree, tree.root, "components").ok_or_else(invalid)?;
     let key = "minecraft:written_book_content";
-    let content = field(tree, components, key).ok_or(INVALID)?;
-    let author = field(tree, content, "author").ok_or(INVALID)?;
+    let content = field(tree, components, key).ok_or_else(invalid)?;
+    let author = field(tree, content, "author").ok_or_else(invalid)?;
     if !matches!(tree.tags.get(author as usize), Some(NbtTag::StringTag(value)) if value == name) {
-        return Err("You can only unlock books you signed.");
+        return Err(tr!("tools.book_author"));
     }
-    let pages = field(tree, content, "pages").ok_or(INVALID)?;
+    let pages = field(tree, content, "pages").ok_or_else(invalid)?;
     if !matches!(tree.tags.get(pages as usize), Some(NbtTag::ListTag(_)))
         || field(tree, components, "minecraft:writable_book_content").is_some()
     {
-        return Err(INVALID);
+        return Err(invalid());
     }
     // Pumpkin's writable codec reads the same filterable pages as plain text.
     let NbtTag::Compound(entries) = &mut tree.tags[components as usize] else {
-        return Err(INVALID);
+        return Err(invalid());
     };
     entries
         .iter_mut()
         .find(|e| e.key == key)
-        .ok_or(INVALID)?
+        .ok_or_else(invalid)?
         .key = "minecraft:writable_book_content".into();
     tree.tags[id as usize] = NbtTag::StringTag("minecraft:writable_book".into());
     Ok(())
@@ -236,8 +240,8 @@ pub async fn book(player: &Player) -> Result<(), String> {
     let equipment = player.get_inventory();
     let inventory = equipment.as_inventory();
     let slot = u32::from(equipment.get_selected_slot());
-    let hint = "Hold one signed book in your main hand.";
-    let held = inventory.get_item(slot).ok_or(hint)?;
+    let hint = || tr!("tools.book_required");
+    let held = inventory.get_item(slot).ok_or_else(hint)?;
     if held
         .get_registry_key()
         .await
@@ -245,25 +249,22 @@ pub async fn book(player: &Player) -> Result<(), String> {
         != "written_book"
         || held.get_count().await != 1
     {
-        return Err(hint.into());
+        return Err(hint());
     }
-    let error = "Could not convert that book.";
-    let mut tree = held.to_nbt().await?.ok_or(error)?;
+    let error = || tr!("tools.book_conversion");
+    let mut tree = held.to_nbt().await?.ok_or_else(error)?;
     unlock(&mut tree, &player.get_name())?;
-    let writable = ItemStack::from_nbt(&tree).ok_or(error)?;
-    let changed = "The held book changed. Try again.";
-    let current = inventory.get_item(slot).ok_or(changed)?;
+    let writable = ItemStack::from_nbt(&tree).ok_or_else(error)?;
+    let changed = || tr!("tools.book_changed");
+    let current = inventory.get_item(slot).ok_or_else(changed)?;
     if u32::from(equipment.get_selected_slot()) != slot
         || current.get_count().await != 1
         || !current.is_similar(held).await
     {
-        return Err(changed.into());
+        return Err(changed());
     }
     inventory.set_item(slot, Some(writable)).await;
-    player.send_system_message(
-        Accent::Utility.sentence("Your book is now ", "editable"),
-        false,
-    );
+    player.send_system_message(msg!("tools.book"), false);
     Ok(())
 }
 

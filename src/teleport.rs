@@ -53,7 +53,7 @@ impl Destination {
                 .filter(|_| !shared.lock().unwrap().vanished.contains_key(&target))
                 .filter(|target| target.get_health() > 0.0)
                 .map(|target| (Location::of(&target), target.get_name(), Accent::Teleport))
-                .ok_or_else(|| "The target is offline or dead.".to_owned()),
+                .ok_or_else(|| tr!("teleport.target_offline")),
         }
     }
 
@@ -69,6 +69,7 @@ struct Pending {
     origin: Location,
     destination: Destination,
     ready_at: Instant,
+    warmup: Duration,
     frame: Frame,
     transition_pending: bool,
 }
@@ -145,7 +146,11 @@ fn waypoint(
         let left = TRACK - closing;
         let trail = position * left * left / (TRACK * TRACK);
         let start = if trail == 0 { "" } else { "◆" };
-        let end = if closing <= TRACK / 2 { "1s" } else { "«" };
+        let end = if closing <= TRACK / 2 {
+            tr!("time.seconds", seconds = 1)
+        } else {
+            "«".into()
+        };
         notification(
             shared,
             player,
@@ -161,7 +166,10 @@ fn waypoint(
         .add_child(accent.text(&format!("{}>", "-".repeat(position))))
         .add_child(notice(&"-".repeat(TRACK - 1 - position)))
         .add_child(accent.text(&format!("  {label}")))
-        .add_child(notice(&format!("  {seconds}s")));
+        .add_child(notice(&format!(
+            "  {}",
+            tr!("time.seconds", seconds = seconds)
+        )));
     notification(shared, player, line);
 }
 
@@ -203,7 +211,7 @@ pub async fn start(
     destination: Destination,
 ) -> Result<(), String> {
     if traveler.get_health() <= 0.0 {
-        return Err("You cannot teleport while dead.".into());
+        return Err(tr!("teleport.dead"));
     }
     let id = player_id(traveler);
     let origin = Location::of(traveler);
@@ -213,7 +221,7 @@ pub async fn start(
         let warmup = state.config.teleports.warmup_seconds;
         let teleports = &mut state.teleports;
         if teleports.pending.contains_key(&id) || teleports.in_flight.contains(&id) {
-            return Err("You already have a teleport in progress.".into());
+            return Err(tr!("teleport.pending"));
         }
         if let Some(time_left) = teleports
             .cooldowns
@@ -221,9 +229,9 @@ pub async fn start(
             .map(|until| until.saturating_duration_since(now))
             && !time_left.is_zero()
         {
-            return Err(format!(
-                "You can teleport again in {}s.",
-                time_left.as_secs() + u64::from(time_left.subsec_nanos() != 0)
+            return Err(tr!(
+                "teleport.cooldown",
+                seconds = time_left.as_secs() + u64::from(time_left.subsec_nanos() != 0)
             ));
         }
 
@@ -232,10 +240,12 @@ pub async fn start(
             seconds: warmup.into(),
             closing: 0,
         };
+        let warmup_duration = Duration::from_secs(warmup.into());
         let pending = Pending {
             origin,
             destination,
-            ready_at: now + Duration::from_secs(warmup.into()),
+            ready_at: now + warmup_duration,
+            warmup: warmup_duration,
             frame,
             transition_pending: true,
         };
@@ -244,7 +254,7 @@ pub async fn start(
             let label = label.to_owned();
             teleports.pending.insert(id, pending);
             drop(state);
-            traveler.send_system_message(notice("Stand still to teleport."), false);
+            traveler.send_system_message(notice(&tr!("teleport.stand_still")), false);
             waypoint(shared, traveler, &label, accent, frame);
             return Ok(());
         }
@@ -269,41 +279,52 @@ pub async fn tick(shared: &Shared, server: &Server) {
             continue;
         };
         let cancellation = if traveler.get_health() <= 0.0 {
-            Some(("You died", "Teleport cancelled because you died."))
+            Some((tr!("teleport.death"), tr!("teleport.cancel_death")))
         } else if !origin.still_at(&traveler) {
-            Some(("You moved", "Teleport cancelled because you moved."))
+            Some((tr!("teleport.moved"), tr!("teleport.cancel_moved")))
         } else {
             None
         };
         if let Some((reason, message)) = cancellation {
             if let Some(pending) = remove_pending(shared, &id, ready_at) {
-                interrupted(shared, &traveler, pending.frame.position, reason, message);
+                interrupted(shared, &traveler, pending.frame.position, &reason, &message);
             }
             continue;
         }
         let now = Instant::now();
         if now < ready_at {
-            let mut state = shared.lock().unwrap();
-            let total = Duration::from_secs(state.config.teleports.warmup_seconds.into());
-            let darkness = state.config.teleports.darkness;
-            let visible = state.config.teleports.particles && !state.vanished.contains_key(&id);
-            let Some(current) = state.teleports.pending.get_mut(&id) else {
+            let update = {
+                let mut state = shared.lock().unwrap();
+                let darkness = state.config.teleports.darkness;
+                let visible = state.config.teleports.particles && !state.vanished.contains_key(&id);
+                let Some(current) = state.teleports.pending.get_mut(&id) else {
+                    continue;
+                };
+                let remaining = ready_at - now;
+                let frame = progress(remaining, current.warmup);
+                let begin = current.transition_pending && remaining <= EFFECT_LEAD;
+                if current.ready_at != ready_at || (current.frame == frame && !begin) {
+                    None
+                } else {
+                    if begin {
+                        current.transition_pending = false;
+                    }
+                    let preview = (begin && visible).then(|| current.destination.clone());
+                    current.frame = frame;
+                    let (label, accent) = current.destination.waypoint();
+                    Some((
+                        label.to_owned(),
+                        accent,
+                        frame,
+                        preview,
+                        remaining,
+                        begin && darkness,
+                    ))
+                }
+            };
+            let Some((label, accent, frame, preview, remaining, darken)) = update else {
                 continue;
             };
-            let remaining = ready_at - now;
-            let frame = progress(remaining, total);
-            let begin = current.transition_pending && remaining <= EFFECT_LEAD;
-            if current.ready_at != ready_at || (current.frame == frame && !begin) {
-                continue;
-            }
-            if begin {
-                current.transition_pending = false;
-            }
-            let preview = (begin && visible).then(|| current.destination.clone());
-            current.frame = frame;
-            let (label, accent) = current.destination.waypoint();
-            let label = label.to_owned();
-            drop(state);
             waypoint(shared, &traveler, &label, accent, frame);
             if let Some(destination) = preview
                 && let Ok((location, _, _)) = destination.resolve(shared, server)
@@ -311,7 +332,7 @@ pub async fn tick(shared: &Shared, server: &Server) {
                 let landing = location.arrival_point(server);
                 particles(server, &origin, landing.as_ref(), Portal::Gathering);
             }
-            if begin && darkness {
+            if darken {
                 dim(&traveler, remaining).await;
             }
         } else {
@@ -329,8 +350,8 @@ pub async fn tick(shared: &Shared, server: &Server) {
                     shared,
                     &traveler,
                     TRACK - 1,
-                    "Teleport failed",
-                    &format!("Teleport failed: {error}"),
+                    &tr!("teleport.failed"),
+                    &tr!("teleport.failure", error = error),
                 );
             }
         }
@@ -356,8 +377,8 @@ pub fn cancel_for_disconnect(shared: &Shared, server: &Server, id: &str) {
                 shared,
                 &traveler,
                 position,
-                "Target disconnected",
-                "Teleport cancelled because the target disconnected.",
+                &tr!("teleport.disconnect"),
+                &tr!("teleport.cancel_disconnect"),
             );
         }
     }
@@ -376,17 +397,17 @@ pub async fn direct(
     let id = player_id(traveler);
     let host_id = player_id(host);
     if id == host_id {
-        return Err("Choose two different players.".into());
+        return Err(tr!("teleport.same_player"));
     }
     if host.get_health() <= 0.0 || server.get_player_by_uuid(host.get_id()).is_none() {
-        return Err("The destination player is unavailable.".into());
+        return Err(tr!("teleport.unavailable"));
     }
     let origin = Location::of(traveler);
     let destination = Location::of(host);
     {
         let mut state = shared.lock().unwrap();
         if !state.teleports.in_flight.insert(id.clone()) {
-            return Err("A teleport is already in progress.".into());
+            return Err(tr!("teleport.in_progress"));
         }
         state.teleports.pending.remove(&id);
     }
@@ -398,9 +419,9 @@ pub async fn direct(
     drop(state);
     arrival(shared, server, traveler, id, origin);
     let message = if hidden {
-        notice("Teleported.")
+        notice(&tr!("teleport.teleported"))
     } else {
-        Accent::Teleport.sentence("Teleported to ", &host.get_name())
+        msg!("teleport.arrival", destination = host.get_name())
     };
     traveler.send_system_message(message, false);
     Ok(())
@@ -446,7 +467,14 @@ async fn finish(
             },
         );
     }
-    traveler.send_system_message(accent.sentence("Teleported to ", &label), false);
+    traveler.send_system_message(
+        match accent {
+            Accent::Home => msg!("homes.arrival", destination = label),
+            Accent::Warp => msg!("warps.arrival", destination = label),
+            _ => msg!("teleport.arrival", destination = label),
+        },
+        false,
+    );
     Ok(())
 }
 

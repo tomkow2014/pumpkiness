@@ -2,7 +2,6 @@ use pumpkin_plugin_api::{Player, Server, command::CommandSender};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Accent::Economy as MONEY,
     Shared,
     commands::{online, visible},
     notice, player_id,
@@ -28,14 +27,14 @@ fn money(cents: u64) -> String {
 }
 
 fn amount(input: &str) -> Result<u64, String> {
-    let invalid = "Enter an amount like 10 or 2.50.";
+    let invalid = || tr!("economy.invalid_amount");
     let (whole, fraction) = input.split_once('.').unwrap_or((input, "00"));
     if whole.is_empty()
         || !whole.bytes().all(|b| b.is_ascii_digit())
         || !(1..=2).contains(&fraction.len())
         || !fraction.bytes().all(|b| b.is_ascii_digit())
     {
-        return Err(invalid.into());
+        return Err(invalid());
     }
     let cents = fraction.parse::<u64>().unwrap() * if fraction.len() == 1 { 10 } else { 1 };
     whole
@@ -43,7 +42,7 @@ fn amount(input: &str) -> Result<u64, String> {
         .ok()
         .and_then(|n| n.checked_mul(100))
         .and_then(|n| n.checked_add(cents))
-        .ok_or_else(|| "That amount is too large.".into())
+        .ok_or_else(|| tr!("economy.amount_too_large"))
 }
 
 pub fn balance(shared: &Shared, player: &Player) -> Result<u64, String> {
@@ -66,30 +65,29 @@ pub fn balance(shared: &Shared, player: &Player) -> Result<u64, String> {
     })
 }
 
-const FULL: &str = "That would exceed the maximum balance.";
-
 fn transfer(saved: &mut Saved, from: &str, to: &str, cents: u64) -> Result<u64, String> {
     if from == to {
-        return Err("You cannot pay yourself.".into());
+        return Err(tr!("economy.pay_self"));
     }
     if cents == 0 {
-        return Err("The minimum payment is $0.01.".into());
+        return Err(tr!("economy.minimum"));
     }
     let sender = saved
         .accounts
         .get(from)
-        .ok_or("Sender account unavailable.")?;
-    let remaining = sender.cents.checked_sub(cents).ok_or_else(|| {
-        format!(
-            "Insufficient funds. Your balance is {}.",
-            money(sender.cents)
-        )
-    })?;
+        .ok_or_else(|| tr!("economy.sender_missing"))?;
+    let remaining = sender
+        .cents
+        .checked_sub(cents)
+        .ok_or_else(|| tr!("economy.insufficient", balance = money(sender.cents)))?;
     let recipient = saved
         .accounts
         .get_mut(to)
-        .ok_or("Recipient account unavailable.")?;
-    recipient.cents = recipient.cents.checked_add(cents).ok_or(FULL)?;
+        .ok_or_else(|| tr!("economy.recipient_missing"))?;
+    recipient.cents = recipient
+        .cents
+        .checked_add(cents)
+        .ok_or_else(|| tr!("economy.maximum"))?;
     saved.accounts.get_mut(from).unwrap().cents = remaining;
     Ok(remaining)
 }
@@ -104,48 +102,51 @@ impl Economy {
     ) -> Result<(), String> {
         match self {
             Self::Balance => {
-                let (player, owner) = if let Some(name) = args.first() {
-                    let player = visible(shared, server, name)?;
-                    let owner = format!("{}'s", player.get_name());
-                    (player, owner)
+                let player = if let Some(name) = args.first() {
+                    visible(shared, server, name)?
                 } else {
-                    (
-                        sender
-                            .as_player()
-                            .ok_or("Use /bal <player> from the console.")?,
-                        "Your".into(),
-                    )
+                    sender
+                        .as_player()
+                        .ok_or_else(|| tr!("economy.balance_console"))?
                 };
-                let value = balance(shared, &player)?;
-                sender.send_system_message(
-                    MONEY.labeled(&format!("{owner} balance: "), &money(value)),
-                );
+                let value = money(balance(shared, &player)?);
+                sender.send_system_message(if args.is_empty() {
+                    msg!("economy.balance", balance = value)
+                } else {
+                    msg!(
+                        "economy.balance_other",
+                        player = player.get_name(),
+                        balance = value
+                    )
+                });
             }
             Self::Top => {
                 let state = shared.lock().unwrap();
                 let mut accounts: Vec<_> = state.saved.accounts.values().collect();
                 accounts.sort_by_key(|a| std::cmp::Reverse(a.cents));
                 let mut lines = Vec::new();
-                for (i, account) in accounts.iter().take(10).enumerate() {
-                    lines.push((
-                        format!("\n{}. {}: ", i + 1, account.name),
-                        money(account.cents),
-                    ));
+                for account in accounts.iter().take(10) {
+                    lines.push((account.name.clone(), money(account.cents)));
                 }
                 drop(state);
                 if lines.is_empty() {
-                    return Err("No balances to show yet.".into());
+                    return Err(tr!("economy.no_balances"));
                 }
-                let mut message = notice("Top balances");
-                for (label, value) in lines {
-                    message = message.add_child(MONEY.labeled(&label, &value));
+                let mut message = notice(&tr!("economy.top_balances"));
+                for (i, (name, value)) in lines.into_iter().enumerate() {
+                    message = message.add_child(msg!(
+                        "economy.entry",
+                        rank = i + 1,
+                        player = name,
+                        balance = value
+                    ));
                 }
                 sender.send_system_message(message);
             }
             Self::Pay => {
                 let player = sender
                     .as_player()
-                    .ok_or("Use /eco give <player> <amount> from the console.")?;
+                    .ok_or_else(|| tr!("economy.pay_console"))?;
                 let cents = amount(args[1])?;
                 let target = visible(shared, server, args[0])?;
                 balance(shared, &player)?;
@@ -156,50 +157,59 @@ impl Economy {
                     .unwrap()
                     .update(|saved| transfer(saved, &from, &to, cents))?;
                 let value = money(cents);
-                sender.send_system_message(MONEY.labeled("Paid ", &value).add_child(
-                    MONEY.labeled(
-                        &format!(" to {}. Balance: ", target.get_name()),
-                        &money(remaining),
-                    ),
+                sender.send_system_message(msg!(
+                    "economy.paid",
+                    amount = value,
+                    player = target.get_name(),
+                    balance = money(remaining)
                 ));
                 target.send_system_message(
-                    MONEY.sentence(&format!("{} paid you ", player.get_name()), &value),
+                    msg!(
+                        "economy.received",
+                        player = player.get_name(),
+                        amount = value
+                    ),
                     false,
                 );
             }
             Self::Eco => {
                 let op = args[0].to_ascii_lowercase();
                 if !matches!(op.as_str(), "give" | "take" | "set") {
-                    return Err("Use /eco <give|take|set> <player> <amount>.".into());
+                    return Err(tr!("economy.usage"));
                 }
                 let cents = amount(args[2])?;
                 if cents == 0 && op != "set" {
-                    return Err("Enter at least $0.01, or use /eco set <player> 0.".into());
+                    return Err(tr!("economy.minimum_change"));
                 }
                 let target = online(shared, server, args[1])?;
                 balance(shared, &target)?;
                 let id = player_id(&target);
                 let new = shared.lock().unwrap().update(|saved| {
-                    let account = saved.accounts.get_mut(&id).ok_or("Account unavailable.")?;
+                    let account = saved
+                        .accounts
+                        .get_mut(&id)
+                        .ok_or_else(|| tr!("economy.account_unavailable"))?;
                     account.cents = match op.as_str() {
-                        "give" => account.cents.checked_add(cents).ok_or(FULL)?,
+                        "give" => account
+                            .cents
+                            .checked_add(cents)
+                            .ok_or_else(|| tr!("economy.maximum"))?,
                         "take" => account
                             .cents
                             .checked_sub(cents)
-                            .ok_or("That player has insufficient funds.")?,
+                            .ok_or_else(|| tr!("economy.insufficient_other"))?,
                         "set" => cents,
                         _ => unreachable!(),
                     };
                     Ok(money(account.cents))
                 })?;
-                sender.send_system_message(
-                    MONEY.sentence(&format!("{}'s balance is now ", target.get_name()), &new),
-                );
+                sender.send_system_message(msg!(
+                    "economy.updated_other",
+                    player = target.get_name(),
+                    balance = new
+                ));
                 if sender.as_player().is_none_or(|p| player_id(&p) != id) {
-                    target.send_system_message(
-                        MONEY.sentence("An administrator updated your balance to ", &new),
-                        false,
-                    );
+                    target.send_system_message(msg!("economy.updated", balance = new), false);
                 }
             }
         }
