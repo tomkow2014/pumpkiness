@@ -43,7 +43,7 @@ fn location(player: &Player) -> String {
 
 fn total(previous: Option<&LastSeen>, session: u64) -> u64 {
     previous
-        .and_then(|record| record.playtime_seconds)
+        .map(|record| record.playtime_seconds)
         .unwrap_or_default()
         .saturating_add(session)
 }
@@ -54,18 +54,20 @@ pub fn logout(shared: &Shared, player: &Player) {
         return;
     };
     let seconds = start.elapsed().as_secs();
-    let mut record = LastSeen {
-        name: player.get_name(),
-        logout: now(),
-        playtime_seconds: None,
-        location: Some(location(player)),
-        mode: Some(mode(player).into()),
+    let name = player.get_name();
+    let logout = now();
+    let location = location(player);
+    let mode = mode(player).into();
+    let mut state = shared.lock().unwrap();
+    let record = LastSeen {
+        name,
+        logout,
+        location,
+        mode,
+        playtime_seconds: total(state.saved.last_seen.get(&id), seconds),
     };
-    let result = shared.lock().unwrap().update(|saved| {
-        record.playtime_seconds = Some(total(saved.last_seen.get(&id), seconds));
-        saved.last_seen.insert(id, record);
-        Ok(())
-    });
+    let result = state.commit(crate::state::Change::Logout(id, record));
+    drop(state);
     if let Err(error) = result {
         pumpkin_plugin_api::logging::log(pumpkin_plugin_api::logging::LogLevel::Error, &error);
     }
@@ -132,10 +134,7 @@ fn logout_uses_configured_zone_only() {
 
 fn offline(command: Extra, sender: &CommandSender, id: &str, record: LastSeen) {
     let ago = last_seen(record.logout, now(), crate::locale::timezone());
-    let playtime = record
-        .playtime_seconds
-        .map(duration)
-        .unwrap_or_else(|| tr!("history.unknown"));
+    let playtime = duration(record.playtime_seconds);
     let message = match command {
         Extra::Seen => msg!("history.seen_offline", player = record.name, ago = ago),
         Extra::Playtime => msg!(
@@ -149,11 +148,8 @@ fn offline(command: Extra, sender: &CommandSender, id: &str, record: LastSeen) {
             uuid = id,
             ago = ago,
             playtime = playtime,
-            location = record.location.unwrap_or_else(|| tr!("history.unknown")),
-            mode = record
-                .mode
-                .map(|m| crate::locale::mode(&m))
-                .unwrap_or_else(|| tr!("history.unknown"))
+            location = record.location,
+            mode = crate::locale::mode(&record.mode)
         ),
     };
     sender.send_system_message(message);
@@ -246,11 +242,14 @@ pub fn report(
 }
 
 #[test]
-fn old_records_and_repeated_sessions() {
-    let mut record: LastSeen = serde_json::from_str(r#"{"name":"Alex","logout":123}"#).unwrap();
-    assert_eq!(record.playtime_seconds, None);
-    assert_eq!(total(Some(&record), 65), 65);
-    record.playtime_seconds = Some(65);
+fn repeated_sessions_accumulate_playtime() {
+    let record = LastSeen {
+        name: "Alex".into(),
+        logout: 123,
+        playtime_seconds: total(None, 65),
+        location: "world (0, 64, 0)".into(),
+        mode: "Survival".into(),
+    };
     assert_eq!(duration(total(Some(&record), 58)), "2m 3s");
     assert_eq!(duration(90060), "1d 1h 1m");
 }

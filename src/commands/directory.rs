@@ -191,6 +191,15 @@ pub(super) async fn help(sender: &CommandSender, args: &[&str]) -> Result<(), St
                     .click_run_command(&format!("{prefix} {key}")),
             );
         }
+        if has_pess {
+            index = index
+                .add_child(
+                    Accent::Utility
+                        .text("\n/pess version")
+                        .click_run_command("/pess version"),
+                )
+                .add_child(msg!("directory.version"));
+        }
         if has_pess && sender.has_permission(super::RELOAD.into()).await {
             index = index
                 .add_child(

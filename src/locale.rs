@@ -250,7 +250,7 @@ fn resolve_timezone(name: &str) -> Result<Option<TimeZone>, String> {
     })
 }
 
-pub fn load(dir: &Path, config: &mut Config, legacy: Value) -> Result<Catalog, String> {
+pub fn load(dir: &Path, config: &mut Config) -> Result<Catalog, String> {
     let timezone = resolve_timezone(&config.timezone)?;
     let name = &config.locale;
     if name.is_empty()
@@ -273,9 +273,9 @@ pub fn load(dir: &Path, config: &mut Config, legacy: Value) -> Result<Catalog, S
     let base = Value::try_from(english()).unwrap();
     let english_path = folder.join("en_US.toml");
     if name != "en_US" && !english_path.try_exists().map_err(|e| e.to_string())? {
-        load_file(&english_path, &base, &Value::Table(Table::new()))?;
+        load_file(&english_path, &base)?;
     }
-    let mut file = load_file(&folder.join(format!("{name}.toml")), &base, &legacy)?;
+    let mut file = load_file(&folder.join(format!("{name}.toml")), &base)?;
     config.messages.motd = file
         .motd
         .iter()
@@ -303,29 +303,18 @@ pub fn mode(name: &str) -> String {
     }
 }
 
-fn load_file(path: &Path, base: &Value, legacy: &Value) -> Result<File, String> {
+fn load_file(path: &Path, base: &Value) -> Result<File, String> {
     let original = read_bytes(path)?;
-    let yaml_path = path.with_extension("yml");
     let mut data: Value = match &original {
         Some(bytes) => toml::from_slice(bytes)
             .map_err(|e| format!("Invalid locale {}: {e}", path.display()))?,
-        None => match read_bytes(&yaml_path)? {
-            Some(bytes) => serde_yaml_ng::from_slice(&bytes)
-                .map_err(|e| format!("Invalid locale {}: {e}", yaml_path.display()))?,
-            None => Value::Table(Table::new()),
-        },
+        None => Value::Table(Table::new()),
     };
-    let migrated = merge(&mut data, legacy);
-    // Only replace the previous built-in usage, preserving translated syntax.
-    let mut added = merge(&mut data, base);
-    if data["syntax"].get("unbanip").and_then(Value::as_str) == Some("/unbanip <ip>") {
-        data["syntax"]["unbanip"] = base["syntax"]["unbanip"].clone();
-        added = true;
-    }
+    let added = merge(&mut data, base);
     let file: File = data
         .try_into()
         .map_err(|e| format!("Invalid locale {}: {e}", path.display()))?;
-    if original.is_none() || migrated || added {
+    if added {
         if let Some(bytes) = original {
             write_atomic(&path.with_extension("toml.bak"), &bytes)?;
         }
@@ -406,14 +395,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pess-locale-{}", std::process::id()));
         let path = dir.join("locales/pl_PL.toml");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let original = "general:\n  usage: 'Użycie: {usage}'\nrules: []\n";
-        fs::write(path.with_extension("yml"), original).unwrap();
+        let original = "rules = []\n[general]\nusage = 'Użycie: {usage}'\n[announcements]\njoin = 'Witaj, {player}!'\n";
+        fs::write(&path, original).unwrap();
         let mut config = Config {
             locale: "pl_PL".into(),
             ..Config::default()
         };
-        let legacy = serde_yaml_ng::from_str("announcements: {join: 'Witaj, {player}!'}").unwrap();
-        let catalog = load(&dir, &mut config, legacy).unwrap();
+        let catalog = load(&dir, &mut config).unwrap();
         assert!(config.messages.rules.is_empty());
         assert_eq!(config.announcements.join, "Witaj, {player}!");
         assert_eq!(catalog.messages["general.usage"], "Użycie: {usage}");
@@ -421,22 +409,22 @@ mod tests {
         assert!(catalog.messages.contains_key("help.seen"));
         assert!(catalog.messages.contains_key("history.seen_online"));
         let generated = fs::read(&path).unwrap();
-        load(&dir, &mut config, Value::Table(Table::new())).unwrap();
+        load(&dir, &mut config).unwrap();
         assert_eq!(fs::read(&path).unwrap(), generated);
         assert_eq!(
-            fs::read_to_string(path.with_extension("yml")).unwrap(),
+            fs::read_to_string(path.with_extension("toml.bak")).unwrap(),
             original
         );
         let partial = "rules = []\n[general]\nusage = 'Nowe: {usage}'\n";
         fs::write(&path, partial).unwrap();
-        let catalog = load(&dir, &mut config, Value::Table(Table::new())).unwrap();
+        let catalog = load(&dir, &mut config).unwrap();
         assert_eq!(catalog.messages["general.usage"], "Nowe: {usage}");
         assert_eq!(
             fs::read_to_string(path.with_extension("toml.bak")).unwrap(),
             partial
         );
         fs::write(&path, "rules = [").unwrap();
-        assert!(load(&dir, &mut config, Value::Table(Table::new())).is_err());
+        assert!(load(&dir, &mut config).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "rules = [");
         fs::remove_dir_all(dir).unwrap();
     }
@@ -449,7 +437,7 @@ mod tests {
             locale: "en_US".into(),
             ..Config::default()
         };
-        load(&dir, &mut config, Value::Table(Table::new())).unwrap();
+        load(&dir, &mut config).unwrap();
         let text = fs::read_to_string(dir.join("locales/en_US.toml")).unwrap();
         assert!(text.contains("<teleport> applies the teleport color"));
         assert!(text.contains("Use <primary> to switch back"));
@@ -474,9 +462,9 @@ mod tests {
             locale: "../config".into(),
             ..Config::default()
         };
-        assert!(load(Path::new("."), &mut config, Value::Table(Table::new())).is_err());
+        assert!(load(Path::new("."), &mut config).is_err());
         config.locale = "en_US".into();
         config.colors.insert("highlight".into(), "blue".into());
-        assert!(load(Path::new("."), &mut config, Value::Table(Table::new())).is_err());
+        assert!(load(Path::new("."), &mut config).is_err());
     }
 }

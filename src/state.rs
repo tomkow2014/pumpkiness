@@ -6,7 +6,9 @@ use std::{
     time::Instant,
 };
 
+mod storage;
 use serde::{Deserialize, Serialize};
+pub(crate) use storage::Change;
 
 use crate::{economy::Account, location::Location, teleport::Teleports};
 
@@ -52,12 +54,16 @@ impl Default for VanishConfig {
 #[serde(default)]
 pub struct EconomyConfig {
     pub starting_balance: u64,
+    pub api_read: BTreeSet<String>,
+    pub api_write: BTreeSet<String>,
 }
 
 impl Default for EconomyConfig {
     fn default() -> Self {
         Self {
             starting_balance: 100,
+            api_read: BTreeSet::new(),
+            api_write: BTreeSet::new(),
         }
     }
 }
@@ -143,76 +149,15 @@ impl Config {
         Self::parse(path, read_bytes(path)?)
     }
 
-    fn import_yaml(yaml_path: &Path, bytes: &[u8]) -> Result<(Self, toml::Value), String> {
-        use serde_yaml_ng::{Mapping, Value};
-        let mut legacy = Value::Mapping(Mapping::new());
-        let parse_error = |error| format!("Could not parse {}: {error}", yaml_path.display());
-        let mut yaml: Mapping = serde_yaml_ng::from_slice(bytes).map_err(parse_error)?;
-        for (section, legacy) in [
-            ("economy", "starting_balance"),
-            ("teleports", "home_limit"),
-            ("teleports", "request_timeout_seconds"),
-            ("teleports", "teleport_warmup_seconds"),
-            ("teleports", "teleport_cooldown_seconds"),
-            ("activity", "afk_timeout_seconds"),
-            ("messages", "route_private_message_aliases"),
-            ("messages", "motd"),
-            ("messages", "rules"),
-        ] {
-            if let Some(value) = yaml.remove(legacy) {
-                let group = yaml
-                    .entry(section.into())
-                    .or_insert_with(|| Value::Mapping(Mapping::new()));
-                let fields = group
-                    .as_mapping_mut()
-                    .ok_or_else(|| format!("{section} must be a settings group"))?;
-                let key = legacy.strip_prefix("teleport_").unwrap_or(legacy);
-                fields.entry(key.into()).or_insert(value);
-            }
-        }
-        for (group, keys) in [
-            ("messages", &["motd", "rules"][..]),
-            ("announcements", &["join", "leave", "first_join"][..]),
-        ] {
-            if let Some(fields) = yaml.get_mut(group).and_then(Value::as_mapping_mut) {
-                for &key in keys {
-                    if let Some(value) = fields.remove(key) {
-                        if group == "messages" {
-                            legacy[key] = value;
-                        } else {
-                            legacy[group][key] = value;
-                        }
-                    }
-                }
-            }
-        }
-        let config = serde_yaml_ng::from_value(Value::Mapping(yaml)).map_err(parse_error)?;
-        let legacy = toml::Value::try_from(legacy).map_err(|e| e.to_string())?;
-        Ok((config, legacy))
-    }
-
     fn parse(path: &Path, original: Option<Vec<u8>>) -> Result<Self, String> {
-        let yaml_path = path.with_extension("yml");
-        let (mut config, legacy) = if let Some(bytes) = &original {
-            if bytes.iter().all(u8::is_ascii_whitespace) {
-                return Err("config.toml is empty".into());
-            }
-            let config = toml::from_slice(bytes)
-                .map_err(|e| format!("Could not parse {}: {e}", path.display()))?;
-            (config, toml::Value::Table(Default::default()))
-        } else if let Some(bytes) = read_bytes(&yaml_path)? {
-            Self::import_yaml(&yaml_path, &bytes)?
-        } else {
-            (
-                Self {
-                    locale: default_locale(),
-                    timezone: default_timezone(),
-                    colors: crate::locale::colors(),
-                    ..Self::default()
-                },
-                toml::Value::Table(Default::default()),
-            )
-        };
+        if let Some(bytes) = &original
+            && bytes.iter().all(u8::is_ascii_whitespace)
+        {
+            return Err("config.toml is empty".into());
+        }
+        // An empty TOML document uses the same field defaults as a partial config.
+        let mut config: Self = toml::from_slice(original.as_deref().unwrap_or_default())
+            .map_err(|e| format!("Could not parse {}: {e}", path.display()))?;
         config.chat.validate()?;
         if config.economy.starting_balance > u64::MAX / 100 {
             return Err("economy.starting_balance is too large to store in cents".into());
@@ -220,13 +165,17 @@ impl Config {
         if config.teleports.request_timeout_seconds == 0 {
             return Err("teleports.request_timeout_seconds must be greater than zero".into());
         }
-        let catalog =
-            crate::locale::load(path.parent().unwrap_or(Path::new(".")), &mut config, legacy)?;
+        let catalog = crate::locale::load(path.parent().unwrap_or(Path::new(".")), &mut config)?;
         if original.is_none() {
             let encoded = toml::to_string_pretty(&config)
                 .map_err(|error| format!("Could not encode {}: {error}", path.display()))?;
             let encoded = format!(
                 "# Edit locales/<locale>.toml for messages, rules, MOTD and announcements.\n# Use /pess reload after editing.\n{encoded}"
+            );
+            let encoded = encoded.replacen(
+                "\napi_read = ",
+                "\n# Exact plugin names. api_read can query balances. api_write also controls all accounts.\napi_read = ",
+                1,
             );
             let encoded = encoded.replacen(
                 "\ntimezone = ",
@@ -341,51 +290,8 @@ fn generated_config_explains_routing_and_announcements_and_ends_with_colors() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-#[test]
-fn migrate_flat_settings_once_after_validation() {
-    let dir = std::env::temp_dir().join(format!("pumpkiness-config-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
-    let path = dir.join("config.toml");
-    let backup = dir.join("config.yml");
-    let invalid = "request_timeout_seconds: 0\n";
-    fs::write(&backup, invalid).unwrap();
-    assert!(Config::load(&path).is_err());
-    assert_eq!(fs::read_to_string(&backup).unwrap(), invalid);
-    assert!(!path.exists());
-
-    let old = "\
-# custom settings
-starting_balance: 7
-home_limit: 4
-teleport_warmup_seconds: 5
-teleport_cooldown_seconds: 12
-teleports: {home_limit: 8}
-afk_timeout_seconds: 0
-route_private_message_aliases: false
-motd: []
-rules: [Welcome]
-";
-    fs::write(&backup, old).unwrap();
-    Config::load(&path).unwrap();
-    let grouped = fs::read_to_string(&path).unwrap();
-    assert!(grouped.contains("[teleports]\nhome_limit = 8"));
-    let config = Config::load(&path).unwrap();
-    assert_eq!(config.economy.starting_balance, 7);
-    assert_eq!(config.teleports.request_timeout_seconds, 60);
-    assert_eq!(config.teleports.warmup_seconds, 5);
-    assert_eq!(config.teleports.cooldown_seconds, 12);
-    assert_eq!(config.activity.afk_timeout_seconds, 0);
-    assert!(!config.messages.route_private_message_aliases);
-    assert!(config.messages.motd.is_empty());
-    assert_eq!(config.messages.rules, ["Welcome"]);
-    assert_eq!(fs::read_to_string(&backup).unwrap(), old);
-    assert_eq!(fs::read_to_string(&path).unwrap(), grouped);
-    fs::remove_dir_all(dir).unwrap();
-}
-
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct Saved {
-    #[serde(default)]
     pub mutes: BTreeMap<String, crate::moderation::mute::Mute>,
     pub last_seen: BTreeMap<String, LastSeen>,
     pub accounts: BTreeMap<String, Account>,
@@ -399,9 +305,9 @@ pub struct Saved {
 pub struct LastSeen {
     pub name: String,
     pub logout: u64,
-    pub playtime_seconds: Option<u64>,
-    pub location: Option<String>,
-    pub mode: Option<String>,
+    pub playtime_seconds: u64,
+    pub location: String,
+    pub mode: String,
 }
 
 pub struct Request {
@@ -424,6 +330,7 @@ pub struct State {
     pub inspections: BTreeMap<String, crate::inspect::View>,
     pub teleports: Teleports,
     path: PathBuf,
+    journal: storage::Journal,
 }
 
 // Change only the value span so comments and unrelated edits survive.
@@ -463,16 +370,15 @@ impl State {
     pub fn load(directory: &Path) -> Result<Self, String> {
         let config = Config::load(&directory.join("config.toml"))?;
         let path = directory.join("locations-and-players.json");
-        let mut saved: Saved = read_json(&path)?.unwrap_or_default();
+        let (mut saved, journal) = storage::Journal::open(&path)?;
         let now = jiff::Timestamp::now().as_second();
         saved.mutes.retain(|_, mute| mute.active(now));
-        // Verify write access before registering commands, even with an existing config.
-        write_json(&path, &saved)?;
 
-        Ok(Self {
+        let mut state = Self {
             config,
             saved,
-            ip_links: read_json(&directory.join("ip-ban-links.json"))?.unwrap_or_default(),
+            journal,
+            ip_links: storage::recover(&directory.join("ip-ban-links.json"))?.unwrap_or_default(),
             back: BTreeMap::new(),
             replies: BTreeMap::new(),
             last_senders: BTreeMap::new(),
@@ -484,11 +390,13 @@ impl State {
             inspections: BTreeMap::new(),
             teleports: Teleports::default(),
             path,
-        })
+        };
+        state.checkpoint()?;
+        Ok(state)
     }
 
     pub fn save_ip_links(&self) -> Result<(), String> {
-        write_json(
+        storage::snapshot(
             &self.path.with_file_name("ip-ban-links.json"),
             &self.ip_links,
         )
@@ -509,23 +417,6 @@ impl State {
         let bytes = read_bytes(&path)?.ok_or("config.toml is missing")?;
         self.config = Config::parse(&path, Some(bytes))?;
         Ok(())
-    }
-
-    pub fn update<T>(
-        &mut self,
-        change: impl FnOnce(&mut Saved) -> Result<T, String>,
-    ) -> Result<T, String> {
-        let mut saved = self.saved.clone();
-        let result = change(&mut saved)?;
-        write_json(&self.path, &saved).map_err(|error| {
-            #[cfg(not(test))]
-            pumpkin_plugin_api::logging::log(pumpkin_plugin_api::logging::LogLevel::Error, &error);
-            #[cfg(test)]
-            eprintln!("{error}");
-            tr!("general.save_failed")
-        })?;
-        self.saved = saved;
-        Ok(result)
     }
 
     pub fn expire_requests(&mut self) {
@@ -565,22 +456,6 @@ pub(crate) fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("Could not read {}: {error}", path.display())),
     }
-}
-
-fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, String> {
-    read_bytes(path)?
-        .map(|bytes| {
-            serde_json::from_slice(&bytes)
-                .map_err(|error| format!("Could not parse {}: {error}", path.display()))
-        })
-        .transpose()
-}
-
-fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
-    let mut encoded = serde_json::to_vec_pretty(value)
-        .map_err(|error| format!("Could not encode {}: {error}", path.display()))?;
-    encoded.push(b'\n');
-    write_atomic(path, &encoded)
 }
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {

@@ -21,7 +21,7 @@ use crate::{
     location::Location,
     moderation::Kind,
     player_id,
-    state::Request,
+    state::{Change, Request},
     teleport::{self, Destination, online as online_id},
     tell,
 };
@@ -132,7 +132,7 @@ fn definitions() -> &'static [Definition] {
         (
             Pess,
             "pess",
-            "PumpkinEss help and configuration",
+            "PumpkinEss help, version and configuration",
             &["subcommand", "category", "page"],
             true,
             false,
@@ -907,6 +907,7 @@ impl CommandSuggestionHandler for Handler {
                 }
             }
             "subcommand" => {
+                add("version");
                 if sender.has_permission(HELP.into()).await {
                     add("help");
                 }
@@ -1099,6 +1100,15 @@ impl Handler {
             Timezone => return crate::timezone::run(&self.state, sender, args.first().copied()),
             Help => return directory::help(sender, args).await,
             Pess => match args {
+                [sub] if sub.eq_ignore_ascii_case("version") => {
+                    sender.send_system_message(msg!(
+                        "general.version",
+                        plugin = env!("CARGO_PKG_VERSION"),
+                        pumpkin = server.get_sys_info().pumpkin_version,
+                        minecraft = server.get_minecraft_version(),
+                    ));
+                    return Ok(());
+                }
                 [sub] if sub.eq_ignore_ascii_case("reload") => {
                     if !sender.has_permission(RELOAD.into()).await {
                         return Err(tr!("general.reload_denied"));
@@ -1254,13 +1264,12 @@ impl Handler {
         }
         if matches!(self.action, DelWarp) {
             let name = location_name(args[0])?;
-            self.state.lock().unwrap().update(|saved| {
-                saved
-                    .warps
-                    .remove(&name)
-                    .ok_or_else(|| tr!("warps.not_found", name = name))?;
-                Ok(())
-            })?;
+            let mut state = self.state.lock().unwrap();
+            if !state.saved.warps.contains_key(&name) {
+                return Err(tr!("warps.not_found", name = name));
+            }
+            state.commit(Change::Warp(name.clone(), None))?;
+            drop(state);
             sender.send_system_message(msg!("warps.deleted", name = name));
             return Ok(());
         }
@@ -1279,23 +1288,16 @@ impl Handler {
                     .transpose()?;
                 let mut state = self.state.lock().unwrap();
                 let limit = state.config.teleports.home_limit;
-                let created = state.update(|saved| {
-                    if let Some(location) = location {
-                        let homes = saved.homes.entry(id).or_default();
-                        save_home(homes, requested.as_deref(), location, limit)?;
-                        return Ok(true);
-                    }
-                    let Some(homes) = saved.homes.get_mut(&id) else {
-                        return Err(tr!("homes.not_found", name = name));
-                    };
+                let mut homes = state.saved.homes.get(&id).cloned().unwrap_or_default();
+                let created = location.is_some();
+                if let Some(location) = location {
+                    save_home(&mut homes, requested.as_deref(), location, limit)?;
+                } else {
                     homes
                         .remove(name)
                         .ok_or_else(|| tr!("homes.not_found", name = name))?;
-                    if homes.is_empty() {
-                        saved.homes.remove(&id);
-                    }
-                    Ok(false)
-                })?;
+                }
+                state.commit(Change::Homes(id, homes))?;
                 drop(state);
                 sender.send_system_message(if created {
                     msg!("homes.saved", name = name)
@@ -1339,13 +1341,9 @@ impl Handler {
             SetWarp | SetSpawn => {
                 let name = first.map(location_name).transpose()?;
                 let location = Location::of(&player);
-                self.state.lock().unwrap().update(|saved| {
-                    if let Some(name) = &name {
-                        saved.warps.insert(name.clone(), location);
-                    } else {
-                        saved.spawn = Some(location);
-                    }
-                    Ok(())
+                self.state.lock().unwrap().commit(match &name {
+                    Some(name) => Change::Warp(name.clone(), Some(location)),
+                    None => Change::Spawn(location),
                 })?;
                 sender.send_system_message(match name {
                     Some(name) => msg!("warps.saved", name = name),
@@ -1397,17 +1395,14 @@ impl Handler {
                 if target_id == id {
                     return Err(tr!("chat.ignore_self"));
                 }
-                let ignored = self.state.lock().unwrap().update(|saved| {
-                    let ignored = saved.ignored.entry(id.clone()).or_default();
-                    if ignored.remove(&target_id) {
-                        if ignored.is_empty() {
-                            saved.ignored.remove(&id);
-                        }
-                        return Ok(false);
-                    }
-                    ignored.insert(target_id);
-                    Ok(true)
-                })?;
+                let mut state = self.state.lock().unwrap();
+                let ignored = !state
+                    .saved
+                    .ignored
+                    .get(&id)
+                    .is_some_and(|set| set.contains(&target_id));
+                state.commit(Change::Ignore(id, target_id, ignored))?;
+                drop(state);
                 sender.send_system_message(if ignored {
                     msg!("chat.ignore", player = target.get_name())
                 } else {

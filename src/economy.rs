@@ -1,3 +1,4 @@
+pub(crate) mod api;
 use pumpkin_plugin_api::{Player, Server, command::CommandSender};
 use serde::{Deserialize, Serialize};
 
@@ -5,7 +6,7 @@ use crate::{
     Shared,
     commands::{online, visible},
     notice, player_id,
-    state::Saved,
+    state::{Change, State},
 };
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -55,40 +56,99 @@ pub fn balance(shared: &Shared, player: &Player) -> Result<u64, String> {
         return Ok(account.cents);
     }
     let cents = state.config.economy.starting_balance * 100;
-    state.update(|saved| {
-        let account = saved.accounts.entry(id).or_insert_with(|| Account {
-            name: name.clone(),
-            cents,
-        });
-        account.name = name;
-        Ok(account.cents)
-    })
+    let cents = state.saved.accounts.get(&id).map_or(cents, |a| a.cents);
+    state.commit(Change::Accounts(vec![(id, Account { name, cents })]))?;
+    Ok(cents)
 }
 
-fn transfer(saved: &mut Saved, from: &str, to: &str, cents: u64) -> Result<u64, String> {
+#[derive(Debug)]
+enum LedgerError {
+    Missing,
+    RecipientMissing,
+    SameAccount,
+    Zero,
+    Insufficient(u64),
+    Overflow,
+    Storage,
+}
+
+impl LedgerError {
+    fn message(self) -> String {
+        match self {
+            Self::Missing => tr!("economy.account_unavailable"),
+            Self::RecipientMissing => tr!("economy.recipient_missing"),
+            Self::SameAccount => tr!("economy.pay_self"),
+            Self::Zero => tr!("economy.minimum"),
+            Self::Insufficient(cents) => tr!("economy.insufficient", balance = money(cents)),
+            Self::Overflow => tr!("economy.maximum"),
+            Self::Storage => tr!("general.save_failed"),
+        }
+    }
+}
+
+enum Adjustment {
+    Deposit(u64),
+    Withdraw(u64),
+    Set(u64),
+}
+
+fn adjust(state: &mut State, id: &str, change: Adjustment) -> Result<u64, LedgerError> {
+    let mut account = state
+        .saved
+        .accounts
+        .get(id)
+        .cloned()
+        .ok_or(LedgerError::Missing)?;
+    let old = account.cents;
+    account.cents = match change {
+        Adjustment::Deposit(0) | Adjustment::Withdraw(0) => return Err(LedgerError::Zero),
+        Adjustment::Deposit(cents) => old.checked_add(cents).ok_or(LedgerError::Overflow)?,
+        Adjustment::Withdraw(cents) => old
+            .checked_sub(cents)
+            .ok_or(LedgerError::Insufficient(old))?,
+        Adjustment::Set(cents) => cents,
+    };
+    let new = account.cents;
+    state
+        .commit(Change::Accounts(vec![(id.into(), account)]))
+        .map_err(|_| LedgerError::Storage)?;
+    Ok(new)
+}
+
+fn transfer(state: &mut State, from: &str, to: &str, cents: u64) -> Result<u64, LedgerError> {
     if from == to {
-        return Err(tr!("economy.pay_self"));
+        return Err(LedgerError::SameAccount);
     }
     if cents == 0 {
-        return Err(tr!("economy.minimum"));
+        return Err(LedgerError::Zero);
     }
-    let sender = saved
+    let mut sender = state
+        .saved
         .accounts
         .get(from)
-        .ok_or_else(|| tr!("economy.sender_missing"))?;
+        .cloned()
+        .ok_or(LedgerError::Missing)?;
+    let mut recipient = state
+        .saved
+        .accounts
+        .get(to)
+        .cloned()
+        .ok_or(LedgerError::RecipientMissing)?;
     let remaining = sender
         .cents
         .checked_sub(cents)
-        .ok_or_else(|| tr!("economy.insufficient", balance = money(sender.cents)))?;
-    let recipient = saved
-        .accounts
-        .get_mut(to)
-        .ok_or_else(|| tr!("economy.recipient_missing"))?;
+        .ok_or(LedgerError::Insufficient(sender.cents))?;
     recipient.cents = recipient
         .cents
         .checked_add(cents)
-        .ok_or_else(|| tr!("economy.maximum"))?;
-    saved.accounts.get_mut(from).unwrap().cents = remaining;
+        .ok_or(LedgerError::Overflow)?;
+    sender.cents = remaining;
+    state
+        .commit(Change::Accounts(vec![
+            (from.into(), sender),
+            (to.into(), recipient),
+        ]))
+        .map_err(|_| LedgerError::Storage)?;
     Ok(remaining)
 }
 
@@ -152,10 +212,8 @@ impl Economy {
                 balance(shared, &player)?;
                 balance(shared, &target)?;
                 let (from, to) = (player_id(&player), player_id(&target));
-                let remaining = shared
-                    .lock()
-                    .unwrap()
-                    .update(|saved| transfer(saved, &from, &to, cents))?;
+                let remaining = transfer(&mut shared.lock().unwrap(), &from, &to, cents)
+                    .map_err(LedgerError::message)?;
                 let value = money(cents);
                 sender.send_system_message(msg!(
                     "economy.paid",
@@ -184,25 +242,18 @@ impl Economy {
                 let target = online(shared, server, args[1])?;
                 balance(shared, &target)?;
                 let id = player_id(&target);
-                let new = shared.lock().unwrap().update(|saved| {
-                    let account = saved
-                        .accounts
-                        .get_mut(&id)
-                        .ok_or_else(|| tr!("economy.account_unavailable"))?;
-                    account.cents = match op.as_str() {
-                        "give" => account
-                            .cents
-                            .checked_add(cents)
-                            .ok_or_else(|| tr!("economy.maximum"))?,
-                        "take" => account
-                            .cents
-                            .checked_sub(cents)
-                            .ok_or_else(|| tr!("economy.insufficient_other"))?,
-                        "set" => cents,
-                        _ => unreachable!(),
-                    };
-                    Ok(money(account.cents))
-                })?;
+                let change = match op.as_str() {
+                    "give" => Adjustment::Deposit(cents),
+                    "take" => Adjustment::Withdraw(cents),
+                    "set" => Adjustment::Set(cents),
+                    _ => unreachable!(),
+                };
+                let new = money(adjust(&mut shared.lock().unwrap(), &id, change).map_err(
+                    |error| match error {
+                        LedgerError::Insufficient(_) => tr!("economy.insufficient_other"),
+                        other => other.message(),
+                    },
+                )?);
                 sender.send_system_message(msg!(
                     "economy.updated_other",
                     player = target.get_name(),
@@ -266,14 +317,16 @@ mod tests {
             );
         }
         for (to, cents) in [("a", 10), ("b", 0), ("b", 101), ("full", 1)] {
-            assert!(state.update(|s| transfer(s, "a", to, cents)).is_err());
+            assert!(transfer(&mut state, "a", to, cents).is_err());
         }
-        assert_eq!(state.update(|s| transfer(s, "a", "b", 99)).unwrap(), 1);
-        fs::create_dir(dir.join("locations-and-players.tmp")).unwrap();
-        assert!(state.update(|s| transfer(s, "b", "a", 100)).is_err());
+        assert_eq!(transfer(&mut state, "a", "b", 99).unwrap(), 1);
+        let journal = dir.join("locations-and-players.jsonl");
+        let hidden = dir.join("hidden");
+        fs::rename(&journal, &hidden).unwrap();
+        assert!(transfer(&mut state, "b", "a", 100).is_err());
         assert_eq!(state.saved.accounts["a"].cents, 1);
         assert_eq!(state.saved.accounts["b"].cents, 149);
-        fs::remove_dir(dir.join("locations-and-players.tmp")).unwrap();
+        fs::rename(hidden, journal).unwrap();
         let reloaded = State::load(&dir).unwrap();
         assert_eq!(reloaded.saved.accounts["a"].cents, 1);
         assert_eq!(reloaded.saved.accounts["b"].cents, 149);

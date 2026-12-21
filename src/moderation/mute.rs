@@ -141,11 +141,7 @@ pub fn apply(
         if state.saved.mutes.get(&id).is_some_and(|m| m.active(now)) {
             return Err(tr!("mute.already", player = mute.name));
         }
-        state.update(|saved| {
-            saved.mutes.retain(|_, m| m.active(now));
-            saved.mutes.insert(id.clone(), mute.clone());
-            Ok(())
-        })?;
+        state.commit(crate::state::Change::Mute(id.clone(), Some(mute.clone())))?;
     }
     if let Some(player) = online(server, &id) {
         crate::warn(&player, mute.message("mute.blocked"));
@@ -178,13 +174,8 @@ pub fn remove(
                 .map(|(id, _)| id.clone()),
         )?
         .ok_or_else(|| tr!("mute.missing", player = target))?;
-        let name = state.update(|saved| {
-            saved
-                .mutes
-                .remove(&id)
-                .map(|m| m.name)
-                .ok_or_else(|| tr!("mute.missing", player = target))
-        })?;
+        let name = state.saved.mutes[&id].name.clone();
+        state.commit(crate::state::Change::Mute(id.clone(), None))?;
         (id, name)
     };
     if let Some(player) = online(server, &id) {

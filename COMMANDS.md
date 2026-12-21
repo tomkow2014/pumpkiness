@@ -5,6 +5,8 @@
 `<required>` and `[optional]` mark arguments. **OP** means operator level 2 or higher by default.
 Aliases use the same permission as the main command.
 
+Most commands accept a unique part of a visible player's name. Press Tab to complete it or Enter to use the match. Matching ignores case and prefers exact names. Kicks and bans require an exact name or UUID.
+
 ## Player list and help
 
 | Command | What it does | Permission | Default |
@@ -12,6 +14,7 @@ Aliases use the same permission as the main command.
 | `/ls`, `/list` | List visible players alphabetically with an online count and AFK markers. Click a name to start a private message. | `pumpkiness:command.ls` | All |
 | `/pess`, `/pess help [category] [page]` | Browse the same commands as `/ehelp`. | `pumpkiness:command.pess` and `pumpkiness:command.ehelp` | All |
 | `/timezone [HH:MM or UTC offset]` | Set the time zone for bans and last seen from your clock or an offset such as UTC+4. Optionally click a matching city to follow its clock changes. | `pumpkiness:command.timezone` | OP |
+| `/pess version` | Show PumpkinEss, Pumpkin and Minecraft versions. | `pumpkiness:command.pess` | All |
 | `/pess reload` | Reload PumpkinEss settings, colors and the active locale without restarting. | `pumpkiness:command.pess` and `pumpkiness:command.reload` | OP |
 | `/ehelp [category] [page]` | Browse permitted PumpkinEss commands. Click a category or try `/ehelp travel`. Click a command to fill the chat input. | `pumpkiness:command.ehelp` | All |
 
@@ -133,7 +136,7 @@ names and Tab completion exclude vanished players, and `/ignore` still applies.
 moderation. Player bans also work for offline players with a logout record.
 To ban an IP, use an address or an online player. To lift it, use the address or the exact name or UUID of a player disconnected by the ban. Example commands include
 `/tempban Alex 1h30m Repeated spam` and `/tempbanip 192.0.2.1 7d`.
-See [ban screens and durations](README.md#kicks-and-bans).
+See [ban screens and durations](CONFIGURATION.md#kicks-and-bans).
 
 With `vanish.join_vanished = true`, players with `pumpkiness:command.vanish`
 join hidden. Joining or leaving while vanished skips the public announcement.

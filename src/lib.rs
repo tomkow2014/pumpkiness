@@ -56,6 +56,16 @@ impl Plugin for PumpkinEss {
         }
     }
 
+    async fn handle_ipc_message(
+        &self,
+        sender: pumpkin_plugin_api::PluginId,
+        message: pumpkin_plugin_api::IpcMessage,
+    ) -> Result<pumpkin_plugin_api::IpcMessage, String> {
+        let shared = self.0.lock().unwrap().clone().ok_or("unavailable")?;
+        let mut state = shared.lock().unwrap();
+        economy::api::handle(&mut state, &sender, &message).map_err(String::from)
+    }
+
     async fn on_load(&self, context: Context) -> Result<(), String> {
         let state = Arc::new(Mutex::new(State::load(Path::new(
             &context.get_data_folder(),
@@ -152,6 +162,30 @@ impl Plugin for PumpkinEss {
                 state.teleports.expire_cooldowns();
             }
         });
+        let storage = state.clone();
+        scheduler::schedule_repeating_task(100, 100, move |_| {
+            let storage = storage.clone();
+            async move {
+                if let Err(error) = storage.lock().unwrap().sync_journal() {
+                    pumpkin_plugin_api::logging::log(
+                        pumpkin_plugin_api::logging::LogLevel::Error,
+                        &error,
+                    );
+                }
+            }
+        });
+        let storage = state.clone();
+        scheduler::schedule_repeating_task(6000, 6000, move |_| {
+            let storage = storage.clone();
+            async move {
+                if let Err(error) = storage.lock().unwrap().checkpoint() {
+                    pumpkin_plugin_api::logging::log(
+                        pumpkin_plugin_api::logging::LogLevel::Error,
+                        &error,
+                    );
+                }
+            }
+        });
         // A reload can enable warmups even if the server started without them.
         scheduler::schedule_repeating_task(1, 1, move |server| {
             let state = state.clone();
@@ -174,6 +208,7 @@ impl Plugin for PumpkinEss {
                     extras::sync_equipment(&shared, &server, &player, false).await;
                 }
             }
+            shared.lock().unwrap().checkpoint()?;
         }
         Ok(())
     }
