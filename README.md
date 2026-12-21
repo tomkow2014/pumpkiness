@@ -13,8 +13,6 @@
   <a href="ECONOMY_API.md">Economy API</a>
 </p>
 
-<p align="center">Unofficial Minecraft plugin. Neither Mojang nor Microsoft approves or endorses PumpkinEss.</p>
-
 <details>
   <summary>Preview</summary>
 
@@ -75,3 +73,5 @@ Run `python3 tools/package.py` to build a ZIP alongside it with the source, lice
 
 PumpkinEss is an independent project
 inspired by [EssentialsX](https://github.com/EssentialsX/Essentials).
+
+**Unofficial Minecraft plugin.** PumpkinEss is not affiliated with or endorsed by PumpkinMC, Mojang or Microsoft.

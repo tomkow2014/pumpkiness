@@ -18,7 +18,8 @@ Target stock Pumpkin `0.3.0+26.4-26.70`. A disposable Pumpkin server loaded the 
 - [ ] Explain `fs.write.data` for plugin storage and `sys.info.ram` for `/gc`. Mention that staff can monitor routed private messages and that IP-ban associations are stored locally.
 - [ ] Disclose any external reporting and provide an opt-out if used. Justify and disclose any file access outside the plugin data folder.
 - [x] Package the [GPL license](LICENSE), [third-party notices](THIRD_PARTY_NOTICES.txt), Rust notices and matching plugin source with the Wasm.
-- [ ] Confirm permission to distribute the logo and gameplay previews. Include the [Minecraft disclaimer](https://www.minecraft.net/en-us/usage-guidelines) in the listing.
+- [x] Confirm asset sources. The developer recorded the gameplay previews and used a generated PumpkinEss logo.
+- [ ] Check the listing against [PumpkinMarket’s branding terms](https://market.pumpkinmc.org/terms) and include the [Minecraft disclaimer](https://www.minecraft.net/en-us/usage-guidelines).
 - [ ] List a monitored support email or Discord on both the developer profile and plugin page. Aim to reply within five business days, including for free plugins.
 
 PumpkinMarket reviews submissions for functionality, stability, originality and accurate listings. Check the submission form for file size and image limits, which were unverified in this review.
